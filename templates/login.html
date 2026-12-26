@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf, logo with context %}
+{% block title %}{{ t('login') }}{% endblock %}
+{% block header %}{{ t('login') }}{% endblock %}
+{% block content %}
+<div class="login-wrap">
+  <section class="login-card section-card">
+    <div class="login-logo">{{ logo() }}</div>
+    <h2>{{ t('welcome') }}</h2>
+    <p>{{ t('secure_panel') }}</p>
+    <form method="post" action="{{ url_for('web.login') }}">
+      {{ csrf() }}
+      {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+      <div class="field"><label for="username">{{ t('username') }}</label><input id="username" name="username" type="text" autocomplete="username" required autofocus dir="ltr"></div>
+      <div class="field"><label for="password">{{ t('password') }}</label><input id="password" name="password" type="password" autocomplete="current-password" required dir="ltr"></div>
+      <button class="button button-full" type="submit">{{ icon('arrow', 18) }}{{ t('sign_in') }}</button>
+    </form>
+    <div class="login-meta"><a href="{{ url_for('web.buy') }}">{{ t('public_purchase') }}</a><span>{{ t('version') }} {{ app_version }}</span></div>
+  </section>
+</div>
+{% endblock %}

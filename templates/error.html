@@ -1,0 +1,4 @@
+{% extends 'base.html' %}
+{% block title %}{{ code }}{% endblock %}
+{% block header %}{{ code }}{% endblock %}
+{% block content %}<section class="error-page section-card"><div class="error-code">{{ code }}</div><h2>{{ message }}</h2><a class="button button-secondary" href="{{ url_for('web.index') }}">{{ t('home') }}</a></section>{% endblock %}

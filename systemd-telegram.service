@@ -1,0 +1,22 @@
+[Unit]
+Description=V2PORTAL Telegram sales bot
+After=network.target v2portal.service
+Wants=v2portal.service
+
+[Service]
+Type=simple
+User=v2portal
+Group=v2portal
+WorkingDirectory=/opt/v2portal
+EnvironmentFile=/etc/v2portal/config.env
+ExecStart=/opt/v2portal/.venv/bin/python -m v2portal.bot
+Restart=on-failure
+RestartSec=8
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/v2portal
+
+[Install]
+WantedBy=multi-user.target

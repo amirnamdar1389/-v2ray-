@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('new_inbound') }}{% endblock %}
+{% block header %}{{ t('new_inbound') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('new_inbound') }}</h2><p>{{ t('advanced_settings') }}</p></div><a class="button button-ghost" href="{{ url_for('web.inbounds') }}">{{ icon('arrow', 16) }}{{ t('back') }}</a></div>
+<section class="section-card"><form method="post">{{ csrf() }}<div class="form-grid">
+  <div class="field"><label for="name">{{ t('name') }}</label><input id="name" name="name" required value="{{ form.get('name', '') }}"></div>
+  <div class="field"><label for="protocol">{{ t('protocol') }}</label><select id="protocol" name="protocol">{% for protocol in ['vless','vmess','trojan','shadowsocks','socks','http','mixed','dokodemo-door'] %}<option value="{{ protocol }}" {{ 'selected' if form.get('protocol') == protocol }}>{{ protocol }}</option>{% endfor %}</select></div>
+  <div class="field"><label for="port">{{ t('port') }} ({{ t('optional') }})</label><input id="port" name="port" type="number" min="1024" max="65535" placeholder="random" value="{{ form.get('port', '') }}" dir="ltr"><p class="field-help">Blank allocates a random port from 20000–45000.</p></div>
+  <div class="field"><label for="listen">Listen</label><input id="listen" name="listen" value="{{ form.get('listen', '0.0.0.0') }}" dir="ltr"></div>
+  <div class="field"><label for="network">{{ t('network') }}</label><select id="network" name="network">{% for network in ['tcp','ws','grpc','tcp,udp'] %}<option value="{{ network }}" {{ 'selected' if form.get('network', 'tcp,udp') == network }}>{{ network }}</option>{% endfor %}</select></div>
+  <div class="field"><label for="security">{{ t('security') }}</label><select id="security" name="security">{% for item in ['none','tls','reality'] %}<option value="{{ item }}" {{ 'selected' if form.get('security', 'none') == item }}>{{ item }}</option>{% endfor %}</select></div>
+  <div class="field"><label for="tls_domain">{{ t('domain') }} (TLS / SNI)</label><input id="tls_domain" name="tls_domain" value="{{ form.get('tls_domain', '') }}" dir="ltr" placeholder="example.com"></div>
+  <div class="field"><label for="cipher">Shadowsocks cipher</label><input id="cipher" name="cipher" value="{{ form.get('cipher', 'aes-256-gcm') }}" dir="ltr"></div>
+  <div class="field"><label for="uuid">Default UUID (optional)</label><input id="uuid" name="uuid" value="{{ form.get('uuid', '') }}" dir="ltr" placeholder="generated automatically"></div>
+  <div class="field"><label for="password">Default password (optional)</label><input id="password" name="password" value="{{ form.get('password', '') }}" dir="ltr" placeholder="generated automatically"></div>
+  <div class="field full"><label for="settings_json">Advanced JSON settings</label><textarea id="settings_json" name="settings_json" dir="ltr" spellcheck="false">{{ form.get('settings_json', '{\n  "path": "/",\n  "serviceName": "v2portal",\n  "privateKey": "",\n  "dest": "www.example.com:443",\n  "serverNames": ["www.example.com"],\n  "shortIds": [""],\n  "publicKey": "",\n  "shortId": "",\n  "spiderX": "/"\n}') }}</textarea><p class="field-help">{{ t('inbound_help') }}</p></div>
+  <div class="field full"><label class="checkbox"><input type="checkbox" name="enabled" value="1" {{ 'checked' if form.get('enabled', '1') }}>{{ t('enabled') }}</label></div>
+</div><div class="form-actions"><button class="button" type="submit">{{ icon('check', 17) }}{{ t('create') }}</button><a class="button button-ghost" href="{{ url_for('web.inbounds') }}">{{ t('cancel') }}</a></div></form></section>
+{% endblock %}

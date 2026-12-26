@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Small operator CLI installed at /usr/local/bin/v2portal.
+set -euo pipefail
+
+case "${1:-status}" in
+  status)
+    systemctl --no-pager --full status v2portal.service v2portal-xray.service || true
+    ;;
+  restart)
+    systemctl restart v2portal.service v2portal-xray.service
+    if systemctl list-unit-files v2portal-telegram.service 2>/dev/null | grep -q v2portal-telegram; then
+      systemctl restart v2portal-telegram.service || true
+    fi
+    ;;
+  logs)
+    journalctl -u v2portal.service -u v2portal-xray.service -n "${2:-100}" --no-pager
+    ;;
+  upgrade)
+    exec /opt/v2portal/install.sh --upgrade
+    ;;
+  shell)
+    exec /bin/bash
+    ;;
+  *)
+    echo "Usage: v2portal {status|restart|logs [lines]|upgrade}" >&2
+    exit 2
+    ;;
+esac

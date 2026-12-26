@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('plans') }}{% endblock %}
+{% block header %}{{ t('plans') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('plans') }}</h2><p>{{ t('plan_settings') }}</p></div></div>
+<div class="dashboard-grid">
+<section class="section-card"><div class="card-header"><h3>{{ t('plans') }}</h3></div><div class="table-wrap"><table><thead><tr><th>{{ t('name') }}</th><th>{{ t('price') }}</th><th>{{ t('duration') }}</th><th>{{ t('data_limit') }}</th><th>{{ t('actions') }}</th></tr></thead><tbody>{% for plan in plans %}<tr><td><span class="cell-title">{{ plan.name }}</span><span class="cell-subtitle">{{ plan.name_en }}</span></td><td>{{ plan.price }}</td><td>{{ plan.duration_days }} {{ t('days') }}</td><td>{{ plan.data_limit_gb }} {{ t('gb') }}</td><td><form method="post" action="{{ url_for('web.plan_toggle', plan_id=plan.id) }}">{{ csrf() }}<button class="button button-ghost button-small" type="submit">{{ t('disable') if plan.active else t('enable') }}</button></form></td></tr>{% endfor %}</tbody></table></div></section>
+<section class="section-card"><div class="card-header"><h3>{{ t('new_order') }}</h3></div><form method="post" action="{{ url_for('web.plan_new') }}">{{ csrf() }}<div class="field"><label for="name">{{ t('name') }}</label><input id="name" name="name" required></div><div class="field"><label for="name_en">English name</label><input id="name_en" name="name_en" dir="ltr"></div><div class="form-grid"><div class="field"><label for="price">{{ t('price') }}</label><input id="price" name="price" type="number" min="0" step="0.01" value="0" dir="ltr"></div><div class="field"><label for="duration_days">{{ t('duration') }}</label><input id="duration_days" name="duration_days" type="number" min="0" value="30" dir="ltr"></div><div class="field full"><label for="data_limit_gb">{{ t('data_limit') }}</label><input id="data_limit_gb" name="data_limit_gb" type="number" min="0" step="0.1" value="0" dir="ltr"></div></div><button class="button" type="submit">{{ icon('plus', 16) }}{{ t('create') }}</button></form></section>
+</div>
+{% endblock %}
