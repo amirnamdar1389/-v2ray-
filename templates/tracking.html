@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon with context %}
+{% block title %}{{ 'Order tracking' if current_language == 'en' else 'پیگیری سفارش' }}{% endblock %}
+{% block header %}{{ 'Order tracking' if current_language == 'en' else 'پیگیری سفارش' }}{% endblock %}
+{% block content %}
+<section class="section-card tracking-card">
+  <span class="eyebrow">V2PORTAL · {{ '#' ~ order.order_id }}</span>
+  <h2>{{ 'Order status' if current_language == 'en' else 'وضعیت سفارش' }}</h2>
+  <p>{{ 'This private link shows status only. Payment references and administrator notes are not public.' if current_language == 'en' else 'این لینک خصوصی فقط وضعیت سفارش را نشان می‌دهد؛ مرجع پرداخت و یادداشت مدیریت عمومی نیست.' }}</p>
+  <div class="detail-grid">
+    <div class="detail-item"><span>{{ 'Status' if current_language == 'en' else 'وضعیت' }}</span><strong>{{ order.status }}</strong></div>
+    <div class="detail-item"><span>{{ 'Payment' if current_language == 'en' else 'پرداخت' }}</span><strong>{{ order.payment_status }}</strong></div>
+    <div class="detail-item"><span>{{ 'Plan' if current_language == 'en' else 'پلن' }}</span><strong>{{ order.plan_name or order.plan_name_en or '—' }}</strong></div>
+    <div class="detail-item"><span>{{ 'Amount' if current_language == 'en' else 'مبلغ' }}</span><strong>{{ order.amount }}</strong></div>
+  </div>
+</section>
+<section class="section-card"><div class="card-header"><h2>{{ 'History' if current_language == 'en' else 'تاریخچه' }}</h2></div>
+  <div class="timeline">{% for event in history %}<div class="timeline-item"><span class="status-dot {{ 'off' if event.status == 'rejected' else '' }}"></span><div><strong>{{ event.status }} · {{ event.payment_status }}</strong><span class="cell-subtitle">{{ event.created_at }}</span></div></div>{% else %}<p class="empty">{{ 'No history is available.' if current_language == 'en' else 'تاریخچه‌ای موجود نیست.' }}</p>{% endfor %}</div>
+</section>
+<div class="form-actions"><a class="button button-secondary" href="{{ url_for('web.buy') }}">{{ 'Create another order' if current_language == 'en' else 'سفارش جدید' }}</a><a class="button button-ghost" href="{{ url_for('web.login') }}">{{ 'Admin login' if current_language == 'en' else 'ورود مدیریت' }}</a></div>
+{% endblock %}

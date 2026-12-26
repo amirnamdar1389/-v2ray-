@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+"""Root-only WireGuard applier; accepts IDs and a fixed staging directory."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SOURCE_DIR = Path("/var/lib/v2portal/wireguard")
+TARGET_DIR = Path("/etc/wireguard")
+UNIT_DIR = Path("/etc/systemd/system")
+ID_RE = re.compile(r"^[0-9]{1,9}$")
+
+
+def run(command: list[str]) -> None:
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=45)
+    if result.returncode:
+        message = (result.stderr or result.stdout or "command failed").strip()
+        raise RuntimeError(message[-1500:])
+
+
+def server_id(value: str) -> str:
+    if not ID_RE.fullmatch(value):
+        raise ValueError("Invalid WireGuard server ID")
+    return value
+
+
+def paths(value: str) -> tuple[str, Path, Path, Path]:
+    value = server_id(value)
+    return value, SOURCE_DIR / f"server-{value}.conf", TARGET_DIR / f"v2portal-{value}.conf", UNIT_DIR / f"v2portal-wireguard-{value}.service"
+
+
+def write_atomic(destination: Path, content: str, mode: int) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name("." + destination.name + ".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.chmod(mode)
+    os.replace(temporary, destination)
+
+
+def apply(value: str) -> None:
+    value, source, target, unit = paths(value)
+    if source.parent != SOURCE_DIR or not source.is_file():
+        raise ValueError("Staging configuration is missing or outside the fixed directory")
+    config = source.read_text(encoding="utf-8")
+    if "\x00" in config or "\r" in config or "[Interface]" not in config or "PrivateKey = " not in config:
+        raise ValueError("Invalid staging configuration")
+    for line in config.splitlines():
+        if line.startswith(("PostUp", "PostDown", "PreUp", "PreDown")):
+            raise ValueError("Shell hooks are not allowed")
+    wg_quick = shutil.which("wg-quick")
+    if not wg_quick:
+        raise RuntimeError("wg-quick is not installed")
+    write_atomic(target, config, 0o600)
+    unit.write_text(
+        "[Unit]\nDescription=V2PORTAL WireGuard server "
+        + value
+        + "\n\n[Service]\nType=simple\nRestart=on-failure\n"
+        + f"ExecStart={wg_quick} up {target}\nExecStop={wg_quick} down {target}\n\n"
+        + "[Install]\nWantedBy=multi-user.target\n",
+        encoding="utf-8",
+    )
+    unit.chmod(0o644)
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", unit.name])
+    run(["systemctl", "restart", unit.name])
+
+
+def stop(value: str, remove: bool = False) -> None:
+    value, _source, target, unit = paths(value)
+    if unit.exists():
+        run(["systemctl", "disable", "--now", unit.name])
+    if remove:
+        target.unlink(missing_ok=True)
+        unit.unlink(missing_ok=True)
+        run(["systemctl", "daemon-reload"])
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: this helper must run as root through restricted sudo", file=sys.stderr)
+        return 1
+    if len(sys.argv) < 3:
+        print("usage: v2portal-wireguard apply ID STAGING | stop ID | remove ID | status ID", file=sys.stderr)
+        return 2
+    action = sys.argv[1]
+    if action == "apply" and len(sys.argv) == 4:
+        value, source, _target, _unit = paths(sys.argv[2])
+        if Path(sys.argv[3]) != source:
+            raise ValueError("Staging path does not match the server ID")
+        apply(value)
+    elif action == "stop" and len(sys.argv) == 3:
+        stop(sys.argv[2])
+    elif action == "remove" and len(sys.argv) == 3:
+        stop(sys.argv[2], remove=True)
+    elif action == "status" and len(sys.argv) == 3:
+        _value, _source, target, unit = paths(sys.argv[2])
+        print(json.dumps({"id": sys.argv[2], "config_exists": target.is_file(), "unit_exists": unit.is_file()}))
+    else:
+        print("invalid arguments", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)

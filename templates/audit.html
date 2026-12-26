@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon with context %}
+{% block title %}{{ t('audit') }}{% endblock %}
+{% block header %}{{ t('audit') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('audit') }}</h2><p>200 {{ t('last_updated') }}</p></div></div>
+<section class="section-card"><div class="table-wrap"><table><thead><tr><th>#</th><th>{{ t('admin') }}</th><th>{{ t('actions') }}</th><th>{{ t('note') }}</th><th>{{ t('created') }}</th></tr></thead><tbody>{% for entry in entries %}<tr><td>{{ entry.id }}</td><td>{{ entry.actor }}</td><td><code>{{ entry.action }}</code></td><td class="muted">{{ entry.detail }}</td><td>{{ entry.created_at }}</td></tr>{% else %}<tr><td colspan="5"><div class="empty">{{ icon('clock', 30) }}<p>{{ t('no_data') }}</p></div></td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

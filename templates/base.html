@@ -1,0 +1,73 @@
+{% from '_macros.html' import icon, csrf, logo with context %}
+<!doctype html>
+<html lang="{{ current_language }}" dir="{{ 'rtl' if current_language == 'fa' else 'ltr' }}" data-theme="{{ current_theme }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>{{ t('app_name') }} · {% block title %}{{ t('dashboard') }}{% endblock %}</title>
+  <link rel="icon" href="{{ url_for('static', filename='icons/favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+<div class="page-progress" aria-hidden="true"><span></span></div>
+<div class="{{ 'app-layout' if current_admin else 'public-layout' }}">
+  {% if current_admin %}
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="{{ url_for('web.dashboard') }}">{{ logo() }}<span>{{ t('app_name') }}<small>{{ t('secure_panel') }}</small></span></a>
+    <nav class="nav-list" aria-label="{{ t('dashboard') }}">
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.dashboard' }}" href="{{ url_for('web.dashboard') }}">{{ icon('dashboard') }}<span>{{ t('dashboard') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.capabilities_page' }}" href="{{ url_for('web.capabilities_page') }}">{{ icon('chart') }}<span>{{ 'Capabilities' if current_language == 'en' else 'امکانات' }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'management.server_page' }}" href="{{ url_for('management.server_page') }}">{{ icon('chart') }}<span>{{ t('server_status') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint and request.endpoint.startswith('web.user') or request.endpoint == 'web.users' }}" href="{{ url_for('web.users') }}">{{ icon('users') }}<span>{{ t('users') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint and request.endpoint.startswith('web.inbound') }}" href="{{ url_for('web.inbounds') }}">{{ icon('server') }}<span>{{ t('inbounds') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint and request.endpoint.startswith('management.wireguard') }}" href="{{ url_for('management.wireguard_page') }}">{{ icon('shield') }}<span>{{ t('wireguard') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.orders' }}" href="{{ url_for('web.orders') }}">{{ icon('orders') }}<span>{{ t('orders') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.plans' }}" href="{{ url_for('web.plans') }}">{{ icon('plans') }}<span>{{ t('plans') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.settings_page' }}" href="{{ url_for('web.settings_page') }}">{{ icon('settings') }}<span>{{ t('settings') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'management.tls_page' }}" href="{{ url_for('management.tls_page') }}">{{ icon('shield') }}<span>{{ t('tls_manager') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'management.updates_page' }}" href="{{ url_for('management.updates_page') }}">{{ icon('refresh') }}<span>{{ t('updates') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.audit_page' }}" href="{{ url_for('web.audit_page') }}">{{ icon('clock') }}<span>{{ t('audit') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'admin.security_page' }}" href="{{ url_for('admin.security_page') }}">{{ icon('shield') }}<span>{{ t('security') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'admin.api_tokens' }}" href="{{ url_for('admin.api_tokens') }}">{{ icon('key') }}<span>{{ t('api_tokens') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'admin.backups_page' }}" href="{{ url_for('admin.backups_page') }}">{{ icon('backup') }}<span>{{ t('backups') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'admin.login_logs' }}" href="{{ url_for('admin.login_logs') }}">{{ icon('log') }}<span>{{ t('login_logs') }}</span></a>
+    </nav>
+    <div class="sidebar-bottom">
+      <a class="public-link" href="{{ url_for('web.buy') }}" target="_blank" rel="noopener">{{ icon('external', 18) }}<span>{{ t('public_purchase') }}</span></a>
+      <div class="language-switch">
+        <a href="{{ url_for('web.language', language='fa', next=request.path) }}" class="{{ 'selected' if current_language == 'fa' }}">فا</a>
+        <a href="{{ url_for('web.language', language='en', next=request.path) }}" class="{{ 'selected' if current_language == 'en' }}">EN</a>
+      </div>
+      <form method="post" action="{{ url_for('web.logout') }}">{{ csrf() }}<button class="nav-link logout-button" type="submit">{{ icon('logout') }}<span>{{ t('logout') }}</span></button></form>
+    </div>
+  </aside>
+  {% endif %}
+  <div class="main-column">
+    <header class="topbar">
+      <div class="topbar-title">
+        {% if current_admin %}<button class="icon-button menu-button" type="button" data-menu-toggle aria-label="{{ t('dashboard') }}">{{ icon('menu') }}</button>{% endif %}
+        <div><span class="eyebrow">{{ t('app_name') }}</span><h1>{% block header %}{{ t('dashboard') }}{% endblock %}</h1></div>
+      </div>
+      <div class="topbar-actions">
+        {% if current_admin and update and update.available %}<a class="button button-secondary button-small update-notification" href="{{ url_for('management.updates_page') }}">{{ icon('refresh', 15) }}{{ t('update_available') }}</a>{% endif %}
+        {% if not current_admin %}<a class="button button-ghost" href="{{ url_for('web.login') }}">{{ icon('user', 18) }}{{ t('login') }}</a>{% endif %}
+        <a class="icon-button theme-toggle" href="{{ url_for('web.theme', mode='light' if current_theme == 'dark' else 'dark', next=request.path) }}" title="{{ t('theme') }}" aria-label="{{ t('theme') }}">{{ icon('sun' if current_theme == 'dark' else 'moon', 18) }}</a>
+        <div class="language-switch public-language">
+          <a href="{{ url_for('web.language', language='fa', next=request.path) }}" class="{{ 'selected' if current_language == 'fa' }}">فا</a>
+          <a href="{{ url_for('web.language', language='en', next=request.path) }}" class="{{ 'selected' if current_language == 'en' }}">EN</a>
+        </div>
+      </div>
+    </header>
+    <main class="{{ 'content' if current_admin else 'public-content' }}">
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}<div class="flash-stack">{% for category, message in messages %}<div class="flash flash-{{ category }}">{{ icon('check' if category == 'success' else 'x', 18) }}<span>{{ message }}</span></div>{% endfor %}</div>{% endif %}
+      {% endwith %}
+      {% block content %}{% endblock %}
+    </main>
+    {% if not current_admin %}<footer class="public-footer"><span>{{ logo() }} {{ t('app_name') }}</span><span>{{ t('brand_credit') }}</span></footer>{% else %}<footer class="panel-footer"><span>{{ t('brand_credit') }}</span></footer>{% endif %}
+  </div>
+</div>
+<script src="{{ url_for('static', filename='js/app.js') }}" defer></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""Restricted root helper for the fixed V2PORTAL Xray systemd unit."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+UNIT = "v2portal-xray.service"
+CONFIG = Path("/var/lib/v2portal/xray/config.json")
+XRAY = Path("/usr/local/bin/xray")
+
+
+def run(command: list[str], timeout: int = 45) -> subprocess.CompletedProcess:
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def fail(result: subprocess.CompletedProcess) -> int:
+    message = (result.stderr or result.stdout or "command failed").strip()
+    print(message[-1500:], file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: this helper must run as root through restricted sudo", file=sys.stderr)
+        return 1
+    if len(sys.argv) != 2 or sys.argv[1] not in {"restart", "status"}:
+        print("usage: v2portal-xray {restart|status}", file=sys.stderr)
+        return 2
+    action = sys.argv[1]
+    if action == "status":
+        result = run(["systemctl", "is-active", UNIT], timeout=15)
+        if result.returncode != 0:
+            return fail(result)
+        print(result.stdout.strip() or "active")
+        return 0
+
+    if not CONFIG.is_file():
+        print(f"ERROR: Xray configuration is missing: {CONFIG}", file=sys.stderr)
+        return 1
+    try:
+        value = json.loads(CONFIG.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or not isinstance(value.get("inbounds"), list):
+            raise ValueError("configuration must contain an inbounds array")
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"ERROR: invalid Xray configuration: {exc}", file=sys.stderr)
+        return 1
+    if XRAY.is_file():
+        result = run([str(XRAY), "run", "-test", "-c", str(CONFIG)], timeout=20)
+        if result.returncode != 0:
+            return fail(result)
+    result = run(["systemctl", "restart", UNIT])
+    if result.returncode != 0:
+        return fail(result)
+    result = run(["systemctl", "is-active", "--quiet", UNIT], timeout=15)
+    if result.returncode != 0:
+        print("ERROR: Xray unit is not active after restart", file=sys.stderr)
+        return 1
+    print("Xray service restarted; tunnel connectivity was not tested")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

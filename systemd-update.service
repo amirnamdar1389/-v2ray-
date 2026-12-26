@@ -1,0 +1,20 @@
+[Unit]
+Description=V2PORTAL GitHub update check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=v2portal
+Group=v2portal
+WorkingDirectory=/opt/v2portal
+EnvironmentFile=/etc/v2portal/config.env
+ExecStart=/opt/v2portal/.venv/bin/python -m v2portal.updates
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/v2portal
+
+[Install]
+WantedBy=multi-user.target

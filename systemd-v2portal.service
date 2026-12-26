@@ -1,0 +1,28 @@
+[Unit]
+Description=V2PORTAL web panel
+After=network.target v2portal-xray.service
+Wants=v2portal-xray.service
+
+[Service]
+Type=simple
+User=v2portal
+Group=v2portal
+WorkingDirectory=/opt/v2portal
+EnvironmentFile=/etc/v2portal/config.env
+ExecStart=/opt/v2portal/.venv/bin/gunicorn --config /opt/v2portal/gunicorn.conf.py v2portal.web:app
+Restart=on-failure
+RestartSec=5
+# The installer relaxes these two directives only when a fixed sudo helper
+# (Xray reload, WireGuard or TLS) is enabled; otherwise the panel remains
+# in this hardened mode.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/v2portal
+RestrictSUIDSGID=true
+# RestrictSUIDSGID is relaxed together with NoNewPrivileges for sudo helpers.
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

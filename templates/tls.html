@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('tls_manager') }}{% endblock %}
+{% block header %}{{ t('tls_manager') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('tls_manager') }}</h2><p>{{ t('tls_help') }}</p></div></div>
+<section class="section-card"><div class="card-header"><h3>{{ t('certificate_status') }}</h3><span class="badge {{ 'badge-active' if tls.issued else 'badge-pending' }}">{{ t('issued') if tls.issued else t('not_issued') }}</span></div>
+<div class="detail-grid"><div class="detail-item"><span>{{ t('domain') }}</span><strong dir="ltr">{{ tls.domain or '—' }}</strong></div><div class="detail-item"><span>{{ t('expires') }}</span><strong>{{ tls.not_after or '—' }}</strong></div><div class="detail-item"><span>{{ t('renewal') }}</span><strong>{{ 'OK' if tls.renewal_config_exists else t('not_configured') }}</strong></div><div class="detail-item"><span>{{ t('privileged_helper') }}</span><strong>{{ 'OK' if tls.helper_available else t('not_installed') }}</strong></div></div>
+{% if tls.certificate_path %}<p class="small" dir="ltr">{{ tls.certificate_path }}</p>{% endif %}</section>
+<section class="section-card"><h3>{{ t('configure_domain_tls') }}</h3><form method="post" action="{{ url_for('management.tls_configure') }}">{{ csrf() }}<div class="form-grid"><div class="field"><label for="tls-domain">{{ t('domain') }}</label><input id="tls-domain" name="domain" required dir="ltr" value="{{ values.panel_domain }}" placeholder="panel.example.com"></div><div class="field"><label for="acme-email">{{ t('acme_email') }} ({{ t('optional') }})</label><input id="acme-email" name="email" type="email" dir="ltr" value="{{ values.acme_email }}" placeholder="admin@example.com"></div></div><div class="form-actions"><button class="button" type="submit">{{ icon('shield', 16) }}{{ t('issue_or_configure') }}</button></div></form>
+{% if values.panel_domain %}<form method="post" action="{{ url_for('management.tls_renew') }}" class="form-actions">{{ csrf() }}<input type="hidden" name="domain" value="{{ values.panel_domain }}"><button class="button button-secondary" type="submit">{{ icon('refresh', 16) }}{{ t('renew_certificate') }}</button></form>{% endif %}
+<p class="small">{{ t('tls_prerequisites') }}</p></section>
+{% endblock %}

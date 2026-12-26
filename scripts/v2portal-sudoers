@@ -1,0 +1,3 @@
+# V2PORTAL runs only these fixed, argument-validating helpers as root.
+# Do not replace this with a general shell or arbitrary command permission.
+v2portal ALL=(root) NOPASSWD: /usr/local/sbin/v2portal-tls, /usr/local/sbin/v2portal-wireguard, /usr/local/sbin/v2portal-xray

@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('add_peer') }}{% endblock %}
+{% block header %}{{ t('add_peer') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('add_peer') }}</h2><p>{{ t('wireguard_peer_help') }}</p></div><a class="button button-ghost" href="{{ url_for('management.wireguard_page') }}">{{ t('back') }}</a></div>
+<section class="section-card"><form method="post">{{ csrf() }}<div class="form-grid">
+<div class="field"><label for="peer-user">{{ t('user') }} ({{ t('optional') }})</label><select id="peer-user" name="user_id"><option value="">{{ t('not_linked') }}</option>{% for user in users %}<option value="{{ user.id }}" {{ 'selected' if form.get('user_id') == user.id|string }}>{{ user.username }}</option>{% endfor %}</select></div>
+<div class="field"><label for="peer-name">{{ t('name') }}</label><input id="peer-name" name="name" required value="{{ form.get('name', '') }}"></div>
+<div class="field full"><label for="peer-allowed">{{ t('allowed_ips') }}</label><input id="peer-allowed" name="allowed_ips" dir="ltr" value="{{ form.get('allowed_ips', '') }}" placeholder="10.66.0.0/24"><p class="field-help">{{ t('allowed_ips_help') }}</p></div>
+<div class="field full"><label class="checkbox"><input type="checkbox" name="enabled" value="1" {{ 'checked' if form.get('enabled', '1') == '1' }}>{{ t('enabled') }}</label></div>
+{% if apply_enabled %}<div class="field full"><label class="checkbox"><input type="checkbox" name="apply" value="1" {{ 'checked' if form.get('apply', '1') == '1' }}>{{ t('apply_now') }}</label></div>{% endif %}
+</div><div class="form-actions"><button class="button" type="submit">{{ icon('plus', 16) }}{{ t('create') }}</button></div></form><p class="small">{{ t('wireguard_key_note') }}</p></section>
+{% endblock %}
