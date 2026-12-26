@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b1020">
+  <meta name="theme-color" content="#000000">
   <title>{{ t('app_name') }} · {% block title %}{{ t('dashboard') }}{% endblock %}</title>
   <link rel="icon" href="{{ url_for('static', filename='icons/favicon.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
@@ -17,6 +17,7 @@
     <a class="brand" href="{{ url_for('web.dashboard') }}">{{ logo() }}<span>{{ t('app_name') }}<small>{{ t('secure_panel') }}</small></span></a>
     <nav class="nav-list" aria-label="{{ t('dashboard') }}">
       <a class="nav-link {{ 'active' if request.endpoint == 'web.dashboard' }}" href="{{ url_for('web.dashboard') }}">{{ icon('dashboard') }}<span>{{ t('dashboard') }}</span></a>
+      <a class="nav-link {{ 'active' if request.endpoint == 'web.capabilities_page' }}" href="{{ url_for('web.capabilities_page') }}">{{ icon('chart') }}<span>{{ 'Capabilities' if current_language == 'en' else 'امکانات' }}</span></a>
       <a class="nav-link {{ 'active' if request.endpoint == 'management.server_page' }}" href="{{ url_for('management.server_page') }}">{{ icon('chart') }}<span>{{ t('server_status') }}</span></a>
       <a class="nav-link {{ 'active' if request.endpoint and request.endpoint.startswith('web.user') or request.endpoint == 'web.users' }}" href="{{ url_for('web.users') }}">{{ icon('users') }}<span>{{ t('users') }}</span></a>
       <a class="nav-link {{ 'active' if request.endpoint and request.endpoint.startswith('web.inbound') }}" href="{{ url_for('web.inbounds') }}">{{ icon('server') }}<span>{{ t('inbounds') }}</span></a>

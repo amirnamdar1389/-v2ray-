@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _IMPORT_TMP = tempfile.mkdtemp(prefix="v2portal-privileged-import-")
 os.environ["V2PORTAL_DATA_DIR"] = _IMPORT_TMP
@@ -75,6 +76,36 @@ class PrivilegedHelperTestCase(unittest.TestCase):
         self.assertEqual(
             self._arguments(),
             [["configure", "2001:db8::1", "admin@example.com"]],
+        )
+
+    def test_xray_reload_uses_fixed_helper_instead_of_direct_systemctl(self):
+        self.app.config.update({
+            "RELOAD_XRAY": True,
+            "XRAY_HELPER": str(self.helper),
+            "XRAY_USE_SUDO": False,
+        })
+        with self.app.app_context():
+            from v2portal.xray import regenerate_xray
+
+            self.assertTrue(regenerate_xray())
+        self.assertEqual(self._arguments(), [["restart"]])
+
+    def test_xray_sudo_reload_is_non_interactive(self):
+        self.app.config.update({
+            "RELOAD_XRAY": True,
+            "XRAY_HELPER": "/usr/local/sbin/v2portal-xray",
+            "XRAY_USE_SUDO": True,
+        })
+        with self.app.app_context(), patch("v2portal.xray.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stderr = b""
+            run.return_value.stdout = b""
+            from v2portal.xray import regenerate_xray
+
+            self.assertTrue(regenerate_xray())
+        self.assertEqual(
+            run.call_args.args[0],
+            ["sudo", "-n", "/usr/local/sbin/v2portal-xray", "restart"],
         )
 
     def test_wireguard_apply_uses_fixed_helper_and_records_status(self):

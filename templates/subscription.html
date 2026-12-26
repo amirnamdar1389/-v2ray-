@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon with context %}
+{% block title %}{{ 'Subscription' if current_language == 'en' else 'اشتراک شما' }}{% endblock %}
+{% block header %}{{ 'Your subscription' if current_language == 'en' else 'اشتراک شما' }}{% endblock %}
+{% block content %}
+<section class="subscription-hero section-card">
+  <div>
+    <span class="eyebrow">V2PORTAL · {{ 'SECURE DELIVERY' if current_language == 'en' else 'انتقال امن' }}</span>
+    <h2>{{ user.display_name or user.username }}</h2>
+    <p>{{ 'Your active connection links and client downloads.' if current_language == 'en' else 'لینک‌های اتصال فعال و فایل‌های مخصوص client شما.' }}</p>
+  </div>
+  <span class="badge badge-active"><span class="badge-dot"></span>{{ 'ACTIVE' if current_language == 'en' else 'فعال' }}</span>
+</section>
+<div class="subscription-meta-grid">
+  <div class="detail-item"><span>{{ 'Username' if current_language == 'en' else 'نام کاربری' }}</span><strong dir="ltr">{{ user.username }}</strong></div>
+  <div class="detail-item"><span>{{ 'Expires' if current_language == 'en' else 'انقضا' }}</span><strong>{{ user.expires_at or ('Never' if current_language == 'en' else 'بدون انقضا') }}</strong></div>
+  <div class="detail-item"><span>{{ 'Data used' if current_language == 'en' else 'مصرف' }}</span><strong>{{ '%.2f'|format(usage.used_gb) }} GB</strong></div>
+  <div class="detail-item"><span>{{ 'Quota' if current_language == 'en' else 'سهمیه' }}</span><strong>{{ 'Unlimited' if usage.unlimited else ('%.2f GB remaining'|format(usage.remaining_gb) if current_language == 'en' else '%.2f گیگ باقی‌مانده'|format(usage.remaining_gb)) }}</strong></div>
+</div>
+<section class="section-card">
+  <div class="card-header"><h2>{{ 'Import / download' if current_language == 'en' else 'وارد کردن و دانلود' }}</h2><span class="small muted">{{ 'Keep this link private' if current_language == 'en' else 'این لینک را خصوصی نگه دارید' }}</span></div>
+  <div class="subscription-actions">
+    <a class="button" href="{{ download_url }}">{{ icon('backup', 17) }}{{ 'Download Base64' if current_language == 'en' else 'دانلود Base64' }}</a>
+    <a class="button button-secondary" href="{{ json_url }}">{{ 'Open JSON' if current_language == 'en' else 'مشاهده JSON' }}</a>
+    <button class="button button-ghost" type="button" data-copy="{{ raw_url }}" data-copied-label="{{ 'Copied' if current_language == 'en' else 'کپی شد' }}">{{ icon('copy', 17) }}{{ 'Copy subscription URL' if current_language == 'en' else 'کپی آدرس اشتراک' }}</button>
+  </div>
+  <div class="field subscription-url-field"><label for="subscription-url">{{ 'Subscription URL' if current_language == 'en' else 'آدرس اشتراک' }}</label><input id="subscription-url" value="{{ raw_url }}" readonly dir="ltr"></div>
+</section>
+<div class="subscription-columns">
+  <section class="section-card">
+    <div class="card-header"><h2>{{ 'Client links' if current_language == 'en' else 'لینک‌های client' }}</h2><span class="small muted">{{ links|length }}</span></div>
+    {% if links %}<div class="credential-list">{% for link in links %}<div class="credential-item subscription-link-item"><code>{{ link }}</code><button class="button button-small button-ghost" type="button" data-copy="{{ link }}">{{ 'Copy' if current_language == 'en' else 'کپی' }}</button></div>{% endfor %}</div>{% else %}<p class="empty">{{ 'No active client links are available.' if current_language == 'en' else 'لینک client فعالی موجود نیست.' }}</p>{% endif %}
+  </section>
+  <section class="section-card qr-card">
+    <div class="card-header"><h2>{{ 'QR code' if current_language == 'en' else 'QR کد' }}</h2></div>
+    <img class="qr-image" src="{{ qr_url }}" alt="{{ 'Subscription QR code' if current_language == 'en' else 'QR کد اشتراک' }}" width="220" height="220">
+    <p class="small">{{ 'Scan with a compatible subscription client. The QR contains the private subscription URL.' if current_language == 'en' else 'با client سازگار اسکن کنید. QR شامل آدرس خصوصی اشتراک است.' }}</p>
+  </section>
+</div>
+{% if wireguard %}<section class="section-card"><div class="card-header"><h2>{{ 'WireGuard peers' if current_language == 'en' else 'پیرهای WireGuard' }}</h2></div><div class="credential-list">{% for peer in wireguard %}<div class="credential-item"><div><strong>{{ peer.name }}</strong><span class="cell-subtitle">{{ peer.server }}</span></div><a class="button button-small button-secondary" href="{{ peer.config_url }}">{{ 'Download .conf' if current_language == 'en' else 'دانلود .conf' }}</a></div>{% endfor %}</div></section>{% endif %}
+<section class="section-card"><h3>{{ 'Before connecting' if current_language == 'en' else 'قبل از اتصال' }}</h3><p class="small">{{ 'Use the generated link only on your own device. If a link stops working, contact support and rotate the subscription token from the admin panel.' if current_language == 'en' else 'لینک تولیدشده را فقط روی دستگاه خود استفاده کنید. در صورت مشکل با پشتیبانی تماس بگیرید و توکن اشتراک را از پنل مدیریت تغییر دهید.' }}</p>{% if support_url %}<a class="button button-ghost" href="{{ support_url }}" rel="noopener">{{ 'Support' if current_language == 'en' else 'پشتیبانی' }}</a>{% endif %}</section>
+{% endblock %}

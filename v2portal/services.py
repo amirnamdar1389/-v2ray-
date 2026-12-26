@@ -52,6 +52,16 @@ def normalise_expiry(value: str | None) -> str | None:
 def user_is_active(user: sqlite3.Row | dict) -> bool:
     if user["status"] != "active":
         return False
+    # Some callers (notably Xray credential rows) deliberately expose only
+    # account status/expiry.  When quota fields are present, enforce them here
+    # as the final access boundary as well as during usage updates.
+    try:
+        limit = float(user["data_limit_gb"] or 0)
+        used = float(user["data_used_gb"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        limit = used = 0
+    if limit > 0 and used >= limit:
+        return False
     expires = user["expires_at"]
     if not expires:
         return True
@@ -69,7 +79,9 @@ def _changed() -> None:
     try:
         from .xray import regenerate_xray
 
-        regenerate_xray()
+        if not regenerate_xray():
+            current_app.logger.error("Xray config was written but validation/reload failed")
+            audit("system", "xray.reload_failed", "config_written_reload_failed")
     except Exception as exc:  # pragma: no cover - operational failure is logged
         current_app.logger.error("Xray regeneration failed: %s", exc)
 
@@ -82,6 +94,28 @@ def _sync_wireguard_access(user_id: int) -> None:
         provision_user_peers(user_id)
     except Exception as exc:  # WireGuard is optional; the config remains reviewable.
         current_app.logger.error("WireGuard access synchronization failed for user %s: %s", user_id, exc)
+
+
+def _refresh_wireguard_servers(server_ids) -> None:
+    """Refresh configs after peer rows have been removed from the database."""
+    from .wireguard import _apply_or_write
+
+    for server_id in sorted(set(server_ids)):
+        try:
+            _apply_or_write(server_id, bool(current_app.config.get("WIREGUARD_APPLY", False)))
+        except Exception as exc:
+            current_app.logger.error("WireGuard refresh failed for server %s: %s", server_id, exc)
+            audit("system", "wireguard.refresh_failed", f"server_id={server_id}")
+
+
+def _order_webhook(event: str, order_id: int) -> None:
+    """Notification is best-effort and must never undo a committed order change."""
+    try:
+        from .webhooks import send_order_webhook
+
+        send_order_webhook(event, order_id)
+    except Exception as exc:
+        current_app.logger.info("Order webhook skipped for %s: %s", order_id, str(exc)[:200])
 
 
 def _validate_username(username: str) -> str:
@@ -153,6 +187,7 @@ def create_user(
     data_limit_gb: float = 0,
     notes: str = "",
     tags: str = "",
+    _defer_effects: bool = False,
 ) -> int:
     username = _validate_username(username)
     if status not in {"pending", "active", "disabled", "expired"}:
@@ -188,14 +223,15 @@ def create_user(
         raise ValueError("Username or Telegram ID already exists") from exc
     user_id = int(cursor.lastrowid)
     create_credentials_for_user(user_id)
-    try:
-        from .wireguard import provision_user_peers
-
-        provision_user_peers(user_id)
-    except Exception as exc:  # WireGuard is optional; keep the user workflow usable.
-        current_app.logger.error("WireGuard peer provisioning failed for user %s: %s", user_id, exc)
     audit("system", "user.created", f"user_id={user_id} username={username}")
-    _changed()
+    if not _defer_effects:
+        try:
+            from .wireguard import provision_user_peers
+
+            provision_user_peers(user_id)
+        except Exception as exc:  # WireGuard is optional; keep the user workflow usable.
+            current_app.logger.error("WireGuard peer provisioning failed for user %s: %s", user_id, exc)
+        _changed()
     return user_id
 
 
@@ -380,7 +416,13 @@ def rotate_subscription(user_id: int) -> str:
 
 
 def delete_user(user_id: int) -> None:
-    get_db().execute("DELETE FROM users WHERE id = ?", (user_id,))
+    db = get_db()
+    server_ids = [
+        row["server_id"]
+        for row in db.execute("SELECT DISTINCT server_id FROM wireguard_peers WHERE user_id = ?", (user_id,)).fetchall()
+    ]
+    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    _refresh_wireguard_servers(server_ids)
     audit("admin", "user.deleted", f"user_id={user_id}")
     _changed()
 
@@ -429,6 +471,7 @@ def create_order(
     )
     order_id = int(cursor.lastrowid)
     audit("customer", "order.created", f"order_id={order_id} plan_id={plan_id}")
+    _order_webhook("order.created", order_id)
     try:
         from .telegram import notify_new_order
 
@@ -479,6 +522,7 @@ def approve_order(order_id: int) -> None:
     )
     _sync_wireguard_access(user["id"])
     audit("admin", "order.approved", f"order_id={order_id} user_id={user['id']}")
+    _order_webhook("order.approved", order_id)
     _changed()
     try:
         from .telegram import notify_order_approved
@@ -509,6 +553,7 @@ def set_order_payment(order_id: int, action: str, reference: str = "") -> None:
         (status, reference or order["payment_reference"], (reference or order["admin_note"])[:500], iso_now(), order_id),
     )
     audit("admin", f"order.payment_{status}", f"order_id={order_id}")
+    _order_webhook(f"order.payment_{status}", order_id)
 
 
 def reject_order(order_id: int, note: str = "") -> None:
@@ -523,6 +568,7 @@ def reject_order(order_id: int, note: str = "") -> None:
         ((note or "")[:500], iso_now(), order_id),
     )
     audit("admin", "order.rejected", f"order_id={order_id}")
+    _order_webhook("order.rejected", order_id)
     try:
         from .telegram import notify_order_rejected
 

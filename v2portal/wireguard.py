@@ -292,7 +292,8 @@ def server_config(server_id: int) -> str:
     if server["dns"]:
         lines.append(f"DNS = {server['dns']}")
     peers = get_db().execute(
-        "SELECT p.*, u.status AS account_status, u.expires_at AS account_expires_at "
+        "SELECT p.*, u.status AS account_status, u.expires_at AS account_expires_at, "
+        "u.data_limit_gb AS account_data_limit_gb, u.data_used_gb AS account_data_used_gb "
         "FROM wireguard_peers p LEFT JOIN users u ON u.id = p.user_id "
         "WHERE p.server_id = ? AND p.enabled = 1 ORDER BY p.id",
         (server_id,),
@@ -304,6 +305,8 @@ def server_config(server_id: int) -> str:
             account = {
                 "status": peer["account_status"],
                 "expires_at": peer["account_expires_at"],
+                "data_limit_gb": peer["account_data_limit_gb"],
+                "data_used_gb": peer["account_data_used_gb"],
             }
             # WireGuard has no panel-level expiry check.  Never put a disabled,
             # pending or expired account's peer into a newly applied config.

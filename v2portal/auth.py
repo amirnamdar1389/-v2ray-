@@ -106,6 +106,10 @@ def csrf_protect() -> None:
     # errors themselves; browser form endpoints continue to require CSRF.
     if _is_admin_api_request():
         return
+    # Signed webhooks use HMAC, timestamp and event-ID verification instead of
+    # a browser session/CSRF token. No other public POST endpoint is exempt.
+    if request.endpoint == "api.receive_webhook_api" and request.path.startswith("/api/webhooks/"):
+        return
     # JSON subscription and health endpoints are GET; Telegram webhook is not
     # exposed by this application.  All browser POST forms carry this token.
     expected = session.get("csrf_token", "")

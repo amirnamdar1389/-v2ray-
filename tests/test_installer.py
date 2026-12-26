@@ -45,6 +45,7 @@ class InstallerTests(unittest.TestCase):
         script = (ROOT / "install.sh").read_text(encoding="utf-8")
         self.assertIn("scripts/v2portal-tls", script)
         self.assertIn("scripts/v2portal-wireguard", script)
+        self.assertIn("scripts/v2portal-xray", script)
         self.assertIn("scripts/v2portal-sudoers", script)
         self.assertIn("systemd-update.timer", script)
         self.assertIn("V2PORTAL_INSTALLED_REVISION", script)
@@ -52,6 +53,7 @@ class InstallerTests(unittest.TestCase):
         sudoers = (ROOT / "scripts" / "v2portal-sudoers").read_text(encoding="utf-8")
         self.assertIn("/usr/local/sbin/v2portal-tls", sudoers)
         self.assertIn("/usr/local/sbin/v2portal-wireguard", sudoers)
+        self.assertIn("/usr/local/sbin/v2portal-xray", sudoers)
         self.assertNotIn("ALL=(ALL)", sudoers)
 
     def test_identifier_normalisation_matches_helper(self):
@@ -82,6 +84,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_sudo_helper_unit_is_relaxed_only_when_needed(self):
         script = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('V2PORTAL_XRAY_USE_SUDO:-1', script)
         self.assertIn('V2PORTAL_WIREGUARD_USE_SUDO:-1', script)
         self.assertIn('V2PORTAL_TLS_USE_SUDO:-1', script)
         self.assertIn("s/^NoNewPrivileges=true$/NoNewPrivileges=false/", script)

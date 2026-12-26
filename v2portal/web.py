@@ -464,8 +464,10 @@ def inbound_toggle(inbound_id: int):
         for user in db.execute("SELECT id FROM users").fetchall():
             create_credentials_for_user(user["id"])
     database.audit("admin", "inbound.toggled", f"inbound_id={inbound_id} enabled={enabled}")
-    regenerate_xray()
-    flash(t("settings_saved"), "success")
+    if regenerate_xray():
+        flash(t("settings_saved"), "success")
+    else:
+        flash("Inbound saved, but Xray validation or fixed-helper reload failed", "error")
     return redirect(url_for("web.inbounds"))
 
 
@@ -475,8 +477,10 @@ def inbound_delete(inbound_id: int):
     _inbound_or_404(inbound_id)
     database.get_db().execute("DELETE FROM inbounds WHERE id = ?", (inbound_id,))
     database.audit("admin", "inbound.deleted", f"inbound_id={inbound_id}")
-    regenerate_xray()
-    flash(t("settings_saved"), "success")
+    if regenerate_xray():
+        flash(t("settings_saved"), "success")
+    else:
+        flash("Inbound deleted, but Xray validation or fixed-helper reload failed", "error")
     return redirect(url_for("web.inbounds"))
 
 
@@ -484,8 +488,9 @@ def inbound_delete(inbound_id: int):
 @login_required
 def orders():
     status = request.args.get("status", "").strip()
-    sql = "SELECT o.*, p.name AS plan_name, u.username AS linked_username FROM orders o "
-    sql += "LEFT JOIN plans p ON p.id = o.plan_id LEFT JOIN users u ON u.id = o.user_id"
+    sql = "SELECT o.*, p.name AS plan_name, u.username AS linked_username, t.token AS tracking_token FROM orders o "
+    sql += "LEFT JOIN plans p ON p.id = o.plan_id LEFT JOIN users u ON u.id = o.user_id "
+    sql += "LEFT JOIN order_tracking t ON t.order_id = o.id"
     params = []
     if status in {"pending", "approved", "rejected"}:
         sql += " WHERE o.status = ?"
@@ -606,6 +611,114 @@ def settings_page():
     return render_template("settings.html", values=values)
 
 
+def _capabilities_context() -> dict:
+    from .capabilities import list_groups
+    from .diagnostics import health_snapshot
+    from .webhooks import event_list, public_settings
+
+    return {
+        "groups": list_groups(),
+        "users": database.get_db().execute("SELECT id, username, display_name FROM users ORDER BY username LIMIT 300").fetchall(),
+        "webhook": public_settings(),
+        "webhook_events": event_list(20),
+        "health": health_snapshot(),
+    }
+
+
+@bp.route("/capabilities")
+@login_required
+def capabilities_page():
+    return render_template("capabilities.html", **_capabilities_context())
+
+
+@bp.route("/capabilities/groups", methods=["POST"])
+@login_required
+def capabilities_group_create():
+    from .capabilities import create_group
+
+    try:
+        create_group(request.form.get("name", ""), request.form.get("name_en", ""))
+        flash("Group created.", "success")
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("web.capabilities_page"))
+
+
+@bp.route("/capabilities/groups/<int:group_id>/delete", methods=["POST"])
+@login_required
+def capabilities_group_delete(group_id: int):
+    from .capabilities import delete_group
+
+    try:
+        delete_group(group_id)
+        flash("Group deleted.", "success")
+    except ValueError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("web.capabilities_page"))
+
+
+@bp.route("/capabilities/users/groups", methods=["POST"])
+@login_required
+def capabilities_user_groups():
+    from .capabilities import set_user_groups
+
+    try:
+        set_user_groups(int(request.form.get("user_id", "0")), [int(value) for value in request.form.getlist("group_ids")])
+        flash("User groups updated.", "success")
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("web.capabilities_page"))
+
+
+@bp.route("/capabilities/usage", methods=["POST"])
+@login_required
+def capabilities_usage():
+    from .capabilities import record_usage
+
+    try:
+        record_usage(
+            int(request.form.get("user_id", "0")),
+            request.form.get("amount_gb", ""),
+            request.form.get("reason", ""),
+            enforce_limit=request.form.get("enforce_limit") == "1",
+        )
+        flash("Usage recorded.", "success")
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("web.capabilities_page"))
+
+
+@bp.route("/capabilities/webhooks", methods=["POST"])
+@login_required
+def capabilities_webhooks():
+    from .webhooks import configure
+
+    try:
+        configure({
+            "webhook_enabled": request.form.get("webhook_enabled") == "1",
+            "webhook_url": request.form.get("webhook_url", ""),
+            "webhook_events": request.form.getlist("webhook_events"),
+            "webhook_secret": request.form.get("webhook_secret", ""),
+            "webhook_ttl_seconds": request.form.get("webhook_ttl_seconds", "300"),
+            "webhook_retention_events": request.form.get("webhook_retention_events", "1000"),
+            "webhook_retention_days": request.form.get("webhook_retention_days", "30"),
+        })
+        flash("Webhook settings saved; the secret was not displayed again.", "success")
+    except (ValueError, TypeError) as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("web.capabilities_page"))
+
+
+@bp.route("/capabilities/webhooks/prune", methods=["POST"])
+@login_required
+def capabilities_webhooks_prune():
+    from .webhooks import prune_events
+
+    prune_events()
+    flash("Webhook event retention cleanup completed.", "success")
+    return redirect(url_for("web.capabilities_page"))
+
+
 @bp.route("/buy", methods=["GET", "POST"])
 def buy():
     instructions = database.setting("payment_instructions", "")
@@ -623,7 +736,13 @@ def buy():
                 payment_method=request.form.get("payment_method", "manual"),
                 payment_reference=request.form.get("payment_reference", ""),
             )
-            return render_template("buy.html", plans=_plans(), success=True, order_id=order_id), 201
+            from .capabilities import tracking_for_order
+
+            tracking = tracking_for_order(order_id)
+            tracking_url = url_for("web.order_tracking", token=tracking["token"], _external=True) if tracking else None
+            return render_template(
+                "buy.html", plans=_plans(), success=True, order_id=order_id, tracking_url=tracking_url
+            ), 201
         except (ValueError, TypeError) as exc:
             flash(str(exc), "error")
     return render_template("buy.html", plans=_plans(), success=False, instructions=instructions)
@@ -643,6 +762,9 @@ def wireguard_subscription(token: str, peer_id: int):
     ).fetchone()
     if not peer or not peer["enabled"] or not peer["server_enabled"]:
         abort(404)
+    from .capabilities import record_subscription_event
+
+    record_subscription_event(user["id"], "wireguard", ip_address=request.remote_addr, user_agent=request.user_agent.string)
     from .wireguard import peer_config
 
     try:
@@ -664,49 +786,138 @@ def subscription(token: str):
         abort(404)
     if request.args.get("format") == "json":
         return subscription_json_for_user(user)
+    from .capabilities import record_subscription_event
+
+    record_subscription_event(user["id"], "download", ip_address=request.remote_addr, user_agent=request.user_agent.string)
     payload = subscription_base64(user["id"])
     response = Response(payload, mimetype="text/plain")
     response.headers["Cache-Control"] = "no-store"
     return response
 
 
-def subscription_json_for_user(user: sqlite3.Row) -> Response:
-    links = subscription_links(user["id"])
-    wireguard = []
+def _subscription_wireguard(user: sqlite3.Row, include_config: bool = False) -> list[dict]:
     rows = database.get_db().execute(
-        "SELECT p.id, p.name, s.name AS server_name FROM wireguard_peers p "
+        "SELECT p.id, p.name, p.server_id, s.name AS server_name FROM wireguard_peers p "
         "JOIN wireguard_servers s ON s.id = p.server_id "
         "WHERE p.user_id = ? AND p.enabled = 1 AND s.enabled = 1 ORDER BY p.id",
         (user["id"],),
     ).fetchall()
-    from .wireguard import peer_config
-
+    result = []
     for row in rows:
-        try:
-            config = peer_config(
-                database.get_db().execute("SELECT server_id FROM wireguard_peers WHERE id = ?", (row["id"],)).fetchone()["server_id"],
-                row["id"],
-            )
-        except (ValueError, TypeError):
-            continue
-        wireguard.append(
-            {
-                "peer_id": row["id"],
-                "name": row["name"],
-                "server": row["server_name"],
-                "config": config,
-                "config_url": url_for("web.wireguard_subscription", token=user["subscription_token"], peer_id=row["id"], _external=True),
-            }
-        )
+        item = {
+            "peer_id": row["id"],
+            "name": row["name"],
+            "server": row["server_name"],
+            "config_url": url_for(
+                "web.wireguard_subscription", token=user["subscription_token"],
+                peer_id=row["id"], _external=True,
+            ),
+        }
+        if include_config:
+            from .wireguard import peer_config
+
+            try:
+                item["config"] = peer_config(row["server_id"], row["id"])
+            except (ValueError, TypeError):
+                continue
+        result.append(item)
+    return result
+
+
+def subscription_json_for_user(user: sqlite3.Row) -> Response:
+    from .capabilities import public_usage_summary, record_subscription_event
+
+    record_subscription_event(
+        user["id"], "json", ip_address=request.remote_addr, user_agent=request.user_agent.string
+    )
+    groups = database.get_db().execute(
+        "SELECT g.id, g.name, g.name_en FROM user_groups g "
+        "JOIN user_group_members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY g.name",
+        (user["id"],),
+    ).fetchall()
     return jsonify(
         {
             "username": user["username"],
             "status": "active" if user_is_active(user) else user["status"],
             "expires_at": user["expires_at"],
-            "links": links,
-            "wireguard": wireguard,
+            "groups": [dict(row) for row in groups],
+            "usage": public_usage_summary(user["id"]),
+            "links": subscription_links(user["id"]),
+            "wireguard": _subscription_wireguard(user, include_config=True),
+            "view_url": url_for("web.subscription_view", token=user["subscription_token"], _external=True),
+            "qr_url": url_for("web.subscription_qr", token=user["subscription_token"], _external=True),
         }
     )
+
+
+@bp.route("/s/<token>/view")
+def subscription_view(token: str):
+    user = database.get_db().execute(
+        "SELECT * FROM users WHERE subscription_token = ?", (token,)
+    ).fetchone()
+    if not user or not user_is_active(user):
+        abort(404)
+    from .capabilities import public_usage_summary, record_subscription_event
+
+    record_subscription_event(
+        user["id"], "view", ip_address=request.remote_addr, user_agent=request.user_agent.string
+    )
+    return render_template(
+        "subscription.html",
+        user=user,
+        links=subscription_links(user["id"]),
+        wireguard=_subscription_wireguard(user),
+        usage=public_usage_summary(user["id"]),
+        raw_url=url_for("web.subscription", token=token, _external=True),
+        json_url=url_for("web.subscription_json", token=token, _external=True),
+        download_url=url_for("web.subscription_download", token=token, _external=True),
+        qr_url=url_for("web.subscription_qr", token=token, _external=True),
+        support_url=database.setting("support_url", ""),
+    )
+
+
+@bp.route("/s/<token>/download")
+def subscription_download(token: str):
+    user = database.get_db().execute(
+        "SELECT * FROM users WHERE subscription_token = ?", (token,)
+    ).fetchone()
+    if not user or not user_is_active(user):
+        abort(404)
+    from .capabilities import record_subscription_event
+
+    record_subscription_event(
+        user["id"], "download", ip_address=request.remote_addr, user_agent=request.user_agent.string
+    )
+    response = Response(subscription_base64(user["id"]), mimetype="text/plain; charset=utf-8")
+    response.headers["Content-Disposition"] = "attachment; filename=v2portal-subscription.txt"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/s/<token>/qr.svg")
+def subscription_qr(token: str):
+    user = database.get_db().execute(
+        "SELECT * FROM users WHERE subscription_token = ?", (token,)
+    ).fetchone()
+    if not user or not user_is_active(user):
+        abort(404)
+    import qrcode
+    from qrcode.image.svg import SvgPathImage
+
+    from .capabilities import record_subscription_event
+
+    record_subscription_event(
+        user["id"], "qr", ip_address=request.remote_addr, user_agent=request.user_agent.string
+    )
+    image = qrcode.make(
+        url_for("web.subscription", token=token, _external=True),
+        image_factory=SvgPathImage,
+        box_size=8,
+        border=2,
+    )
+    response = Response(image.to_string(), mimetype="image/svg+xml")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.route("/api/subscription/<token>")
@@ -721,13 +932,52 @@ def subscription_json(token: str):
 
 @bp.route("/api/health")
 def health():
+    from .diagnostics import health_snapshot
+
+    return jsonify(health_snapshot())
+
+
+@bp.route("/api/health/readiness")
+def readiness():
+    from .diagnostics import health_snapshot
+
+    snapshot = health_snapshot()
+    return jsonify(snapshot), 200 if snapshot["ready"] else 503
+
+
+def _public_tracking_history(order_id: int) -> list[dict]:
+    from .capabilities import tracking_history
+
+    return [
+        {key: row[key] for key in ("id", "status", "payment_status", "created_at")}
+        for row in tracking_history(order_id)
+    ]
+
+
+@bp.route("/track/<token>")
+def order_tracking(token: str):
+    from .capabilities import tracking_for_token
+
+    order = tracking_for_token(token)
+    if order is None:
+        abort(404)
+    return render_template(
+        "tracking.html",
+        order=dict(order),
+        history=_public_tracking_history(order["order_id"]),
+    )
+
+
+@bp.route("/api/track/<token>")
+def order_tracking_json(token: str):
+    from .capabilities import tracking_for_token
+
+    order = tracking_for_token(token)
+    if order is None:
+        abort(404)
     return jsonify(
-        {
-            "status": "ok",
-            "service": "V2PORTAL",
-            "version": current_version(),
-            "xray_config_exists": Path(current_xray_config()).exists(),
-        }
+        order=dict(order),
+        history=_public_tracking_history(order["order_id"]),
     )
 
 

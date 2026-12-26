@@ -35,12 +35,12 @@ revoking it and creating a replacement.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/admin/stats` | User, inbound, WireGuard and order counts |
-| GET/POST | `/api/admin/users` | List or create users |
+| GET/POST | `/api/admin/users` | Paginated list (`page`, `per_page`, `q`, `status`, `group_id`) or create users |
 | GET/PATCH/DELETE | `/api/admin/users/<id>` | Read, update or delete a user |
 | POST | `/api/admin/users/bulk` | Bounded bulk user action |
-| GET/POST | `/api/admin/inbounds` | List or create Xray inbounds |
-| PATCH/PUT | `/api/admin/inbounds/<id>` | Update inbound metadata |
-| GET/POST | `/api/admin/orders` | List or create orders |
+| GET/POST | `/api/admin/inbounds` | Paginated list or create Xray inbounds; responses redact credentials/settings |
+| PATCH/PUT | `/api/admin/inbounds/<id>` | Update inbound metadata; response is redacted |
+| GET/POST | `/api/admin/orders` | Paginated list or create orders; payment references/admin notes are redacted |
 | POST | `/api/admin/orders/<id>/approve` | Approve an eligible order |
 | POST | `/api/admin/orders/<id>/reject` | Reject an order |
 | POST | `/api/admin/orders/<id>/payment` | Verify or reject card-to-card payment |
@@ -74,6 +74,64 @@ The update checker calls the GitHub API for the branch in
 notification. The daily systemd timer is disabled when
 `V2PORTAL_UPDATE_CHECK=0`. Network checks do not run while rendering ordinary
 web requests.
+
+## Health, readiness and diagnostics
+
+```text
+GET /api/health
+GET /api/health/readiness
+GET /api/admin/diagnostics                 (read)
+GET /api/admin/xray/validate               (read)
+POST /api/admin/xray/rebuild               (admin)
+```
+
+`/api/health` always describes the current process and local checks. Readiness
+returns `503` when the database or generated Xray JSON is not ready. Both include
+`live_server_connectivity: not_tested`; a healthy panel response is not proof of
+an Xray connection, WireGuard handshake or ACME certificate. Diagnostics never
+returns environment secrets. Rebuild is atomic and uses the fixed root helper
+for reload; it does not perform a live client connection test.
+
+List endpoints accept `page` (starting at 1) and `per_page` (1–100, default
+100). Responses include `count` for the returned rows, `total`, `page`,
+`per_page`, and `pages`.
+
+## Groups, usage and subscription events
+
+```text
+GET/POST   /api/admin/groups
+PATCH/PUT/DELETE /api/admin/groups/<id>
+GET/PUT/POST /api/admin/users/<id>/groups      {"group_ids":[1,2]} for writes
+POST       /api/admin/users/bulk/group        {"group_id":1,"user_ids":[2,3],"action":"add"}
+GET/POST   /api/admin/users/<id>/usage
+GET        /api/admin/users/<id>/subscription-events
+```
+
+Usage creation accepts `amount_gb`, optional `reason`, and `enforce_limit` (default
+`true`). A positive limit can mark an active user `expired` when reached; zero
+is unlimited. The same quota boundary applies to user edits, bulk enable/renew
+and CSV imports, and is checked again before subscription or Xray access is
+generated. Usage responses include used/limit/remaining/percent and recent
+ledger entries. Subscription events are recorded for view, JSON, download, QR
+and WireGuard downloads.
+
+## Order tracking and CSV
+
+```text
+GET /track/<order-token>                 public HTML, sanitized
+GET /api/track/<order-token>             public JSON, sanitized
+GET /api/admin/orders/<id>/tracking      authenticated metadata/history
+GET /api/admin/users/export?status=active&group_id=1
+POST /api/admin/users/import             {"csv":"...", "commit":false}
+```
+
+Order tokens are high-entropy secrets. Public order/history responses never
+include bank references or administrator notes. CSV export is bounded to 5000
+rows, omits subscription tokens and escapes spreadsheet formulas. CSV import
+accepts at most 500 rows and requires a `username` column. `commit:false` is a
+validation-only dry-run; `commit:true` creates/updates only after all rows pass
+validation. Invalid input returns `400` and does not intentionally commit the
+batch.
 
 ## TLS
 
@@ -151,3 +209,48 @@ curl -X POST https://panel.example.com/api/admin/orders/42/payment \
 `action` can be `verify` or `reject`. The service rejects approval while a
 card-to-card payment is unverified. This does not claim bank confirmation or
 automatic payment processing.
+
+## Signed webhooks
+
+Configure webhooks at `/capabilities` or through the authenticated settings API:
+
+```text
+GET  /api/admin/settings
+POST /api/admin/settings
+GET  /api/admin/webhooks/events
+POST /api/admin/webhooks/prune
+POST /api/webhooks/<provider>             (signed public receiver)
+```
+
+`POST /api/admin/settings` accepts the ordinary settings fields plus
+`webhook_enabled`, `webhook_url`, `webhook_events`, `webhook_secret`,
+`webhook_ttl_seconds`, `webhook_retention_events`, and
+`webhook_retention_days`. The response contains `secret_configured` but never
+the secret itself. The destination must be HTTPS without userinfo, query
+parameters or fragments. A secret must contain 32–512 characters; an empty
+secret preserves the existing value.
+
+Outbound order events use these headers:
+
+```text
+X-V2Portal-Event: order.created
+X-V2Portal-Event-ID: random-event-id
+X-V2Portal-Timestamp: 2026-01-01T00:00:00+00:00
+X-V2Portal-Signature: hex-HMAC-SHA256
+```
+
+The signature is HMAC-SHA256 of `timestamp + "." + raw_body` using UTF-8 and
+the configured secret. Outbound payloads contain order metadata, not payment
+references or administrator notes. Delivery status/HTTP status is available in
+the event audit; a mocked delivery is not proof of a real receiver.
+
+The public receiver verifies the signature, requires an event ID of 8–200
+allowed characters, enforces the timestamp TTL (30–3600 seconds), applies a
+rate limit, and stores event IDs in `webhook_replays` for replay protection.
+Duplicate IDs return `409`, bad signatures `401`, stale timestamps `408`, and
+rate limiting `429`. The receiver records an authenticated event; it does not
+execute arbitrary commands. Retention cleanup preserves active replay guards.
+
+See [CAPABILITIES.md](CAPABILITIES.md) for the complete 30-item map and
+[OPERATIONS.md](OPERATIONS.md) for target-server validation and the Xray reload
+fix.

@@ -78,6 +78,8 @@ class Settings:
             if item.strip()
         }
         self.reload_xray = env_bool("V2PORTAL_RELOAD_XRAY", False)
+        self.xray_helper = os.getenv("V2PORTAL_XRAY_HELPER", "/usr/local/sbin/v2portal-xray")
+        self.xray_use_sudo = env_bool("V2PORTAL_XRAY_USE_SUDO", True)
         self.secure_cookies = env_bool("V2PORTAL_SECURE_COOKIES", False)
         self.wireguard_apply = env_bool("V2PORTAL_WIREGUARD_APPLY", False)
         self.wireguard_validate = env_bool("V2PORTAL_WIREGUARD_VALIDATE", True)
@@ -140,6 +142,8 @@ class Settings:
             "TELEGRAM_TOKEN": self.telegram_token,
             "TELEGRAM_ADMIN_IDS": self.telegram_admin_ids,
             "RELOAD_XRAY": self.reload_xray,
+            "XRAY_HELPER": self.xray_helper,
+            "XRAY_USE_SUDO": self.xray_use_sudo,
             "WIREGUARD_APPLY": self.wireguard_apply,
             "WIREGUARD_VALIDATE": self.wireguard_validate,
             "WIREGUARD_HELPER": self.wireguard_helper,

@@ -47,6 +47,8 @@ Useful environment variables:
   V2PORTAL_XRAY_ASSET=Xray-linux-64.zip
   V2PORTAL_XRAY_SHA256=...            Optional archive checksum override
   V2PORTAL_XRAY_REQUIRE_SHA256=1      Fail if no checksum can be verified
+  V2PORTAL_XRAY_HELPER=/usr/local/sbin/v2portal-xray
+  V2PORTAL_XRAY_USE_SUDO=1            Use sudo -n for fixed Xray reloads
   V2PORTAL_WIREGUARD_APPLY=1          Apply WireGuard through the restricted root helper
   V2PORTAL_WIREGUARD_USE_SUDO=1       Use sudo -n for the root helper
   V2PORTAL_TLS_USE_SUDO=1             Use sudo -n for panel TLS operations
@@ -385,6 +387,8 @@ V2PORTAL_PUBLIC_HOST=$PUBLIC_HOST
 V2PORTAL_TELEGRAM_TOKEN=${V2PORTAL_TELEGRAM_TOKEN:-}
 V2PORTAL_TELEGRAM_ADMIN_IDS=${V2PORTAL_TELEGRAM_ADMIN_IDS:-}
 V2PORTAL_RELOAD_XRAY=$([[ "$SKIP_XRAY" == "1" ]] && printf 0 || printf 1)
+V2PORTAL_XRAY_HELPER=${V2PORTAL_XRAY_HELPER:-/usr/local/sbin/v2portal-xray}
+V2PORTAL_XRAY_USE_SUDO=${V2PORTAL_XRAY_USE_SUDO:-1}
 V2PORTAL_SECURE_COOKIES=$SECURE_COOKIES
 V2PORTAL_TRUST_PROXY=$([[ -n "$TLS_IDENTIFIER" ]] && printf 1 || printf 0)
 V2PORTAL_REPO_URL=$REPO_URL
@@ -410,8 +414,10 @@ install -d -m 0755 /etc/wireguard
 
 # The panel calls only these fixed helpers through a restricted sudoers rule.
 # They validate every argument and never invoke a user-supplied shell command.
+# The Xray helper is fixed to one unit and one config path.
 install -m 0755 "$APP_DIR/scripts/v2portal-tls" /usr/local/sbin/v2portal-tls
 install -m 0755 "$APP_DIR/scripts/v2portal-wireguard" /usr/local/sbin/v2portal-wireguard
+install -m 0755 "$APP_DIR/scripts/v2portal-xray" /usr/local/sbin/v2portal-xray
 install -m 0440 "$APP_DIR/scripts/v2portal-sudoers" /etc/sudoers.d/v2portal
 
 CREDENTIALS_FILE="$CONFIG_DIR/initial-credentials.txt"
@@ -677,7 +683,7 @@ if [[ "$SKIP_SERVICES" != "1" ]]; then
   # sudo needs to honor its setuid bit for the two fixed root helpers.
   # Keep the hardened unit when sudo helpers are disabled; enable only the
   # required privilege transition when either integration uses sudo.
-  if [[ "${V2PORTAL_WIREGUARD_USE_SUDO:-1}" == "1" || "${V2PORTAL_TLS_USE_SUDO:-1}" == "1" ]]; then
+  if [[ "${V2PORTAL_XRAY_USE_SUDO:-1}" == "1" || "${V2PORTAL_WIREGUARD_USE_SUDO:-1}" == "1" || "${V2PORTAL_TLS_USE_SUDO:-1}" == "1" ]]; then
     sed -i \
       -e 's/^NoNewPrivileges=true$/NoNewPrivileges=false/' \
       -e 's/^RestrictSUIDSGID=true$/RestrictSUIDSGID=false/' \

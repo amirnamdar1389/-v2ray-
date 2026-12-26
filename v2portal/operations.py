@@ -12,6 +12,8 @@ from .db import audit, get_db
 from .services import (
     GROUP_PROTOCOLS,
     _changed,
+    _refresh_wireguard_servers,
+    _sync_wireguard_access,
     iso_now,
     normalise_expiry,
     user_is_active,
@@ -39,10 +41,14 @@ def update_user_details(
     if language not in {"fa", "en"}:
         raise ValueError("Invalid language")
     db = get_db()
-    if not db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+    user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
         raise ValueError("User not found")
     if plan_id is not None and not db.execute("SELECT 1 FROM plans WHERE id = ?", (plan_id,)).fetchone():
         raise ValueError("Invalid plan")
+    new_limit = max(0.0, float(data_limit_gb or 0))
+    if status == "active" and new_limit > 0 and float(user["data_used_gb"] or 0) >= new_limit:
+        status = "expired"
     db.execute(
         "UPDATE users SET display_name = ?, status = ?, plan_id = ?, expires_at = ?, "
         "data_limit_gb = ?, telegram_id = ?, language = ?, notes = ?, tags = ?, updated_at = ? "
@@ -52,7 +58,7 @@ def update_user_details(
             status,
             plan_id,
             normalise_expiry(expires_at),
-            max(0, float(data_limit_gb or 0)),
+            new_limit,
             str(telegram_id).strip() if telegram_id else None,
             language,
             (notes or "")[:2000],
@@ -62,6 +68,7 @@ def update_user_details(
         ),
     )
     audit("admin", "user.updated", f"user_id={user_id}")
+    _sync_wireguard_access(user_id)
     _changed()
 
 
@@ -80,10 +87,21 @@ def bulk_user_action(action: str, user_ids: list[int], *, days: int = 30) -> int
     if not existing:
         raise ValueError("No matching users")
     now = iso_now()
+    removed_server_ids = []
     if action == "delete":
+        removed_server_ids = [
+            row["server_id"]
+            for row in db.execute(
+                f"SELECT DISTINCT server_id FROM wireguard_peers WHERE user_id IN ({placeholders})", ids
+            ).fetchall()
+        ]
         db.execute(f"DELETE FROM users WHERE id IN ({placeholders})", ids)
     elif action == "enable":
-        db.execute(f"UPDATE users SET status = 'active', updated_at = ? WHERE id IN ({placeholders})", [now, *ids])
+        db.execute(
+            f"UPDATE users SET status = CASE WHEN data_limit_gb > 0 AND data_used_gb >= data_limit_gb "
+            f"THEN 'expired' ELSE 'active' END, updated_at = ? WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
     elif action == "disable":
         db.execute(f"UPDATE users SET status = 'disabled', updated_at = ? WHERE id IN ({placeholders})", [now, *ids])
     else:
@@ -101,10 +119,16 @@ def bulk_user_action(action: str, user_ids: list[int], *, days: int = 30) -> int
                     pass
             expiry = (start + timedelta(days=days)).isoformat() if days else None
             db.execute(
-                "UPDATE users SET status = 'active', expires_at = ?, updated_at = ? WHERE id = ?",
+                "UPDATE users SET status = CASE WHEN data_limit_gb > 0 AND data_used_gb >= data_limit_gb "
+                "THEN 'expired' ELSE 'active' END, expires_at = ?, updated_at = ? WHERE id = ?",
                 (expiry, now, user["id"]),
             )
     audit("admin", f"user.bulk_{action}", f"count={len(existing)}")
+    if action != "delete":
+        for user in existing:
+            _sync_wireguard_access(user["id"])
+    if removed_server_ids:
+        _refresh_wireguard_servers(removed_server_ids)
     _changed()
     return len(existing)
 

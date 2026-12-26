@@ -231,8 +231,9 @@ def build_config() -> dict:
         protocol = inbound["protocol"]
         host = _public_host(inbound)
         credentials = db.execute(
-            "SELECT c.*, u.username, u.status, u.expires_at FROM user_credentials c "
-            "JOIN users u ON u.id = c.user_id WHERE c.inbound_id = ? AND c.enabled = 1 ORDER BY c.id",
+            "SELECT c.*, u.username, u.status, u.expires_at, u.data_limit_gb, u.data_used_gb "
+            "FROM user_credentials c JOIN users u ON u.id = c.user_id "
+            "WHERE c.inbound_id = ? AND c.enabled = 1 ORDER BY c.id",
             (inbound["id"],),
         ).fetchall()
         active = [credential for credential in credentials if user_is_active(credential)]
@@ -311,18 +312,32 @@ def regenerate_xray() -> bool:
         current_app.logger.error("Refusing to install invalid Xray config: %s", exc)
         return False
     if current_app.config.get("RELOAD_XRAY"):
+        # The panel runs as an unprivileged user.  Calling systemctl directly
+        # here used to write a new config but silently fail to reload Xray.
+        # Use the fixed root helper instead; never build a shell command from
+        # database or request values.
+        helper = current_app.config.get("XRAY_HELPER", "")
+        if not helper:
+            current_app.logger.error("Xray reload is enabled but XRAY_HELPER is not configured")
+            return False
+        command = [helper, "restart"]
+        if current_app.config.get("XRAY_USE_SUDO", True):
+            command = ["sudo", "-n", *command]
         try:
             result = subprocess.run(
-                ["systemctl", "restart", "v2portal-xray.service"],
+                command,
                 capture_output=True,
-                timeout=20,
+                timeout=30,
                 check=False,
             )
             if result.returncode != 0:
-                current_app.logger.error("Xray restart failed: %s", result.stderr.decode(errors="replace")[-1000:])
+                current_app.logger.error(
+                    "Xray helper restart failed: %s",
+                    (result.stderr or result.stdout or b"unknown error")[-1000:].decode(errors="replace"),
+                )
                 return False
         except (OSError, subprocess.TimeoutExpired) as exc:
-            current_app.logger.error("Could not restart Xray: %s", exc)
+            current_app.logger.error("Could not restart Xray through the fixed helper: %s", exc)
             return False
     return True
 

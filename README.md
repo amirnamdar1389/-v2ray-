@@ -3,10 +3,12 @@
 A private Xray administration panel with SQLite, a bilingual responsive UI,
 subscriptions, sales orders and an optional Telegram sales bot.
 
-> **Scope:** this repository is a working core, not a claim of a fixed feature
-> count. The features listed below are implemented and tested. Payment-gateway
-> automation, custom billing providers and additional modules can be added
-> without changing the installer or database location.
+> **Scope:** this repository includes a working core plus 30 concrete specialized
+> capabilities documented in [docs/CAPABILITIES.md](docs/CAPABILITIES.md). Local
+> tests cover generation, routing, database behavior and signatures; live
+> Xray/WireGuard/ACME connectivity still requires target-server validation.
+> Payment-gateway automation, custom billing providers and additional modules
+> can be added without changing the installer or database location.
 
 ## Implemented features
 
@@ -21,7 +23,9 @@ subscriptions, sales orders and an optional Telegram sales bot.
 - Administrative password/session controls, login logs, scoped API tokens,
   Bearer-protected JSON endpoints, CSV exports and SQLite backups.
 - Bulk user/order actions, credential rotation and per-user notes/tags.
-- Light and dark themes with Persian and English labels.
+- Black/white monochrome dark and light themes with Persian and English labels.
+- Black/white subscription landing page with copyable links, Base64 download,
+  local SVG QR code and per-user WireGuard peer downloads.
 - User status/level management: pending, active, disabled and expired.
 - VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, mixed and Dokodemo-door
   inbound configuration generation.
@@ -48,6 +52,17 @@ subscriptions, sales orders and an optional Telegram sales bot.
 - WireGuard server/peer management, X25519 keys, wg-quick configs and per-user
   client configuration downloads.
 - Manual card-to-card payment verification before order activation.
+- Component health/readiness, diagnostics, Xray validation and fixed-helper reload.
+- Paginated API lists, group management, usage ledger/quota enforcement and
+  subscription access events.
+- Private order tracking with sanitized status history.
+- Filtered CSV export and dry-run/commit CSV import.
+- Signed outbound webhooks and a signed inbound receiver with timestamp TTL,
+  rate limiting and replay protection.
+
+See [the 30-capability map](docs/CAPABILITIES.md) and the
+[operations runbook](docs/OPERATIONS.md) for implementation and validation
+boundaries.
 
 ## Requirements
 
@@ -200,14 +215,19 @@ sudo env V2PORTAL_XRAY_FORCE_UPDATE=1 V2PORTAL_XRAY_VERSION=latest \
 For an active user:
 
 ```text
-/s/TOKEN                 base64-encoded newline-separated client links
-/api/subscription/TOKEN  JSON with links and expiry
+/s/TOKEN                 base64-encoded newline-separated client links (legacy raw)
+/s/TOKEN/view            black/white HTML landing page with copy/download actions
+/s/TOKEN/download        Base64 text attachment
+/s/TOKEN/qr.svg          locally generated SVG QR for the private subscription URL
+/api/subscription/TOKEN  JSON with links, groups, usage, WireGuard and QR URLs
 ```
 
 The token can be rotated from the user detail page. Disabled, pending and
 expired users cannot read their subscription. Dokodemo-door is generated as
 an Xray inbound but has no standard client subscription link; mixed inbounds
-can be consumed through HTTP/SOCKS-compatible clients.
+can be consumed through HTTP/SOCKS-compatible clients. Public order tracking is
+available at `/track/ORDER_TOKEN` and `/api/track/ORDER_TOKEN`; it never exposes
+bank references or administrator notes.
 
 ## Server, updates, TLS and WireGuard
 
@@ -275,6 +295,10 @@ The interface footer includes the requested brand text: **طراحی و توسع
   in the root-only environment file.
 - Xray configuration is validated before replacement. If validation fails,
   the previous working configuration is left in place.
+- Reload uses the fixed root-only `/usr/local/sbin/v2portal-xray` helper through
+  restricted sudoers. The panel user does not call `systemctl` directly; a
+  failed helper restart is reported instead of being shown as a successful
+  reload. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Development and tests
 

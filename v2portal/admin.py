@@ -11,6 +11,7 @@ from flask import (
     Blueprint,
     Response,
     abort,
+    current_app,
     flash,
     g,
     redirect,
@@ -68,7 +69,10 @@ def _csv_response(filename: str, header: list[str], rows: list[list]) -> Respons
     for row in rows:
         # Prevent spreadsheet formula execution when an administrator exports
         # values that were supplied by a customer.
-        writer.writerow(["'" + str(value) if str(value).startswith(("=", "+", "-", "@")) else value for value in row])
+        writer.writerow([
+            "'" + str(value) if str(value).lstrip(" \t\r\n").startswith(("=", "+", "-", "@")) else value
+            for value in row
+        ])
     response = Response(output.getvalue(), mimetype="text/csv; charset=utf-8")
     response.headers["Content-Disposition"] = f"attachment; filename={filename}"
     response.headers["Cache-Control"] = "no-store"
@@ -334,9 +338,12 @@ def inbound_export():
 @login_required
 def inbound_reload():
     if regenerate_xray():
-        flash("Xray configuration regenerated and reloaded", "success")
+        if current_app.config.get("RELOAD_XRAY"):
+            flash("Xray configuration regenerated and fixed-helper restart succeeded", "success")
+        else:
+            flash("Xray configuration regenerated; automatic reload is disabled", "success")
     else:
-        flash("Xray configuration could not be validated or reloaded", "error")
+        flash("Xray configuration could not be validated or the fixed-helper reload failed", "error")
     return redirect(url_for("web.inbounds"))
 
 

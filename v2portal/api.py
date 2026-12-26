@@ -1,10 +1,12 @@
 """Bearer-token protected JSON API for administrative integrations."""
 from __future__ import annotations
 
+import csv
+import io
 import sqlite3
 from functools import wraps
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request, url_for
 
 from . import db as database
 from .auth import api_required
@@ -66,6 +68,54 @@ def _boolean(value, field: str) -> bool:
     return value
 
 
+def _pagination() -> tuple[int, int, int]:
+    try:
+        page = int(request.args.get("page", "1"))
+        per_page = int(request.args.get("per_page", "100"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("page and per_page must be integers") from exc
+    if page < 1 or not 1 <= per_page <= 100:
+        raise ValueError("page must be positive and per_page must be between 1 and 100")
+    return page, per_page, (page - 1) * per_page
+
+
+def _inbound_public(row) -> dict:
+    """Return metadata only; credentials and nested settings are never API output."""
+    value = dict(row)
+    for key in ("uuid", "password", "settings_json"):
+        value.pop(key, None)
+    value["settings_configured"] = bool(row["settings_json"] and row["settings_json"] != "{}")
+    return value
+
+
+def _order_public(row) -> dict:
+    value = dict(row)
+    value.pop("payment_reference", None)
+    value.pop("admin_note", None)
+    return value
+
+
+def _tracking_history_public(rows) -> list[dict]:
+    return [
+        {key: row[key] for key in ("id", "status", "payment_status", "created_at")}
+        for row in rows
+    ]
+
+
+def _csv_response(filename: str, fields: list[str], rows: list[sqlite3.Row]) -> Response:
+    from .capabilities import csv_cell
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(fields)
+    for row in rows:
+        writer.writerow([csv_cell(row[key]) if key in row.keys() else "" for key in fields])
+    response = Response(output.getvalue(), mimetype="text/csv; charset=utf-8")
+    response.headers["Content-Disposition"] = f"attachment; filename={filename}"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _errors(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -75,6 +125,10 @@ def _errors(view):
             return jsonify(error=str(exc)), 403
         except (ValueError, TypeError, OverflowError, sqlite3.IntegrityError) as exc:
             return jsonify(error=str(exc)), 400
+        except OSError as exc:
+            return jsonify(error=str(exc)[:500]), 500
+        except sqlite3.Error:
+            return jsonify(error="Database operation failed"), 500
 
     return wrapped
 
@@ -103,20 +157,43 @@ def stats():
 def users_list():
     query = request.args.get("q", "").strip()[:100]
     status = request.args.get("status", "").strip()
-    sql = "SELECT * FROM users"
+    page, per_page, offset = _pagination()
+    group_raw = request.args.get("group_id", "").strip()
+    try:
+        group_id = int(group_raw) if group_raw else None
+    except ValueError as exc:
+        raise ValueError("group_id must be an integer") from exc
+    sql = "SELECT u.* FROM users u"
     clauses = []
     params = []
+    if group_id is not None:
+        sql += " JOIN user_group_members gm ON gm.user_id = u.id"
+        clauses.append("gm.group_id = ?")
+        params.append(group_id)
     if query:
-        clauses.append("(username LIKE ? OR display_name LIKE ? OR tags LIKE ? OR notes LIKE ?)")
+        clauses.append("(u.username LIKE ? OR u.display_name LIKE ? OR u.tags LIKE ? OR u.notes LIKE ?)")
         params.extend([f"%{query}%"] * 4)
     if status in {"pending", "active", "disabled", "expired"}:
-        clauses.append("status = ?")
+        clauses.append("u.status = ?")
         params.append(status)
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY id DESC LIMIT 500"
-    rows = database.get_db().execute(sql, params).fetchall()
-    return jsonify(users=[user_payload(row) for row in rows], count=len(rows))
+    count_sql = "SELECT COUNT(DISTINCT u.id) FROM users u"
+    if group_id is not None:
+        count_sql += " JOIN user_group_members gm ON gm.user_id = u.id"
+    if clauses:
+        count_sql += " WHERE " + " AND ".join(clauses)
+    total = database.get_db().execute(count_sql, params).fetchone()[0]
+    sql += " ORDER BY u.id DESC LIMIT ? OFFSET ?"
+    rows = database.get_db().execute(sql, [*params, per_page, offset]).fetchall()
+    return jsonify(
+        users=[user_payload(row) for row in rows],
+        count=len(rows),
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=(total + per_page - 1) // per_page,
+    )
 
 
 @bp.route("/api/admin/users", methods=["POST"])
@@ -205,8 +282,18 @@ def users_bulk():
 @api_required()
 @_errors
 def inbounds_list():
-    rows = database.get_db().execute("SELECT * FROM inbounds ORDER BY id DESC").fetchall()
-    return jsonify(inbounds=[dict(row) for row in rows], count=len(rows))
+    page, per_page, offset = _pagination()
+    db = database.get_db()
+    total = db.execute("SELECT COUNT(*) FROM inbounds").fetchone()[0]
+    rows = db.execute("SELECT * FROM inbounds ORDER BY id DESC LIMIT ? OFFSET ?", (per_page, offset)).fetchall()
+    return jsonify(
+        inbounds=[_inbound_public(row) for row in rows],
+        count=len(rows),
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=(total + per_page - 1) // per_page,
+    )
 
 
 @bp.route("/api/admin/inbounds", methods=["POST"])
@@ -229,7 +316,7 @@ def inbounds_create():
         enabled=_boolean(value.get("enabled", True), "enabled"),
     )
     row = database.get_db().execute("SELECT * FROM inbounds WHERE id = ?", (inbound_id,)).fetchone()
-    return jsonify(inbound=dict(row)), 201
+    return jsonify(inbound=_inbound_public(row)), 201
 
 
 @bp.route("/api/admin/inbounds/<int:inbound_id>", methods=["PATCH", "PUT"])
@@ -250,7 +337,7 @@ def inbounds_update(inbound_id: int):
         merged["settings_json"] = json.dumps(value["settings"], ensure_ascii=False)
     update_inbound_details(inbound_id, merged)
     row = database.get_db().execute("SELECT * FROM inbounds WHERE id = ?", (inbound_id,)).fetchone()
-    return jsonify(inbound=dict(row))
+    return jsonify(inbound=_inbound_public(row))
 
 
 @bp.route("/api/admin/orders", methods=["POST"])
@@ -268,7 +355,13 @@ def orders_create():
         payment_reference=value.get("payment_reference", ""),
     )
     row = database.get_db().execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    return jsonify(order=dict(row)), 201
+    from .capabilities import tracking_for_order
+
+    tracking = tracking_for_order(order_id)
+    return jsonify(
+        order=_order_public(row),
+        tracking_url=url_for("web.order_tracking", token=tracking["token"], _external=True) if tracking else None,
+    ), 201
 
 
 @bp.route("/api/admin/orders", methods=["GET"])
@@ -276,14 +369,26 @@ def orders_create():
 @_errors
 def orders_list():
     status = request.args.get("status", "").strip()
+    page, per_page, offset = _pagination()
+    db = database.get_db()
     sql = "SELECT o.*, p.name AS plan_name FROM orders o LEFT JOIN plans p ON p.id = o.plan_id"
+    count_sql = "SELECT COUNT(*) FROM orders"
     params = []
     if status in {"pending", "approved", "rejected"}:
         sql += " WHERE o.status = ?"
+        count_sql += " WHERE status = ?"
         params.append(status)
-    sql += " ORDER BY o.id DESC LIMIT 500"
-    rows = database.get_db().execute(sql, params).fetchall()
-    return jsonify(orders=[dict(row) for row in rows], count=len(rows))
+    total = db.execute(count_sql, params).fetchone()[0]
+    sql += " ORDER BY o.id DESC LIMIT ? OFFSET ?"
+    rows = db.execute(sql, [*params, per_page, offset]).fetchall()
+    return jsonify(
+        orders=[_order_public(row) for row in rows],
+        count=len(rows),
+        total=total,
+        page=page,
+        per_page=per_page,
+        pages=(total + per_page - 1) // per_page,
+    )
 
 
 @bp.route("/api/admin/orders/<int:order_id>/approve", methods=["POST"])
@@ -543,3 +648,275 @@ def wireguard_peer_config_api(peer_id: int):
     if row is None:
         return jsonify(error="WireGuard peer not found"), 404
     return jsonify(config=peer_config(row["server_id"], peer_id))
+
+
+# ---------------------------------------------------------------------------
+# Specialized operations.  Keep these routes explicit: a menu item without a
+# service is not a capability.
+# ---------------------------------------------------------------------------
+
+@bp.route("/api/admin/diagnostics")
+@api_required()
+@_errors
+def diagnostics_api():
+    from .diagnostics import diagnostics
+
+    return jsonify(diagnostics=diagnostics())
+
+
+@bp.route("/api/admin/xray/validate")
+@api_required()
+@_errors
+def xray_validate_api():
+    from .diagnostics import validate_generated_config
+
+    result = validate_generated_config()
+    return jsonify(xray=result), 200 if result["valid"] else 400
+
+
+@bp.route("/api/admin/xray/rebuild", methods=["POST"])
+@api_required("admin")
+@_errors
+def xray_rebuild_api():
+    from .diagnostics import rebuild_config
+
+    return jsonify(xray=rebuild_config()), 201
+
+
+def _safe_settings() -> dict:
+    from .webhooks import public_settings
+
+    keys = (
+        "company_name",
+        "subscription_domain",
+        "support_url",
+        "language",
+        "telegram_bot_username",
+    )
+    return {
+        "values": {key: database.setting(key, "") for key in keys},
+        "payment_instructions_configured": bool(database.setting("payment_instructions", "")),
+        "webhooks": public_settings(),
+    }
+
+
+@bp.route("/api/admin/settings", methods=["GET"])
+@api_required()
+@_errors
+def settings_get_api():
+    return jsonify(settings=_safe_settings())
+
+
+@bp.route("/api/admin/settings", methods=["POST"])
+@api_required("write")
+@_errors
+def settings_post_api():
+    from .services import update_panel_settings
+    from .webhooks import WEBHOOK_FIELDS, configure
+
+    value = _body()
+    general = {key: value[key] for key in (
+        "company_name", "subscription_domain", "support_url", "language",
+        "telegram_bot_username", "payment_instructions",
+    ) if key in value}
+    if general:
+        update_panel_settings(general)
+    webhook_values = {key: value[key] for key in [*WEBHOOK_FIELDS, "webhook_secret"] if key in value}
+    webhook_result = configure(webhook_values) if webhook_values else None
+    return jsonify(settings=_safe_settings(), webhook=webhook_result)
+
+
+@bp.route("/api/admin/groups", methods=["GET"])
+@api_required()
+@_errors
+def groups_list_api():
+    from .capabilities import list_groups
+
+    rows = list_groups()
+    return jsonify(groups=[dict(row) for row in rows], count=len(rows))
+
+
+@bp.route("/api/admin/groups", methods=["POST"])
+@api_required("write")
+@_errors
+def groups_create_api():
+    from .capabilities import create_group
+
+    value = _body()
+    group_id = create_group(value.get("name", ""), value.get("name_en", ""))
+    row = database.get_db().execute("SELECT * FROM user_groups WHERE id = ?", (group_id,)).fetchone()
+    return jsonify(group=dict(row)), 201
+
+
+@bp.route("/api/admin/groups/<int:group_id>", methods=["PATCH", "PUT"])
+@api_required("write")
+@_errors
+def groups_update_api(group_id: int):
+    from .capabilities import update_group
+
+    value = _body()
+    update_group(group_id, value.get("name", ""), value.get("name_en", ""))
+    row = database.get_db().execute("SELECT * FROM user_groups WHERE id = ?", (group_id,)).fetchone()
+    return jsonify(group=dict(row))
+
+
+@bp.route("/api/admin/groups/<int:group_id>", methods=["DELETE"])
+@api_required("write")
+@_errors
+def groups_delete_api(group_id: int):
+    from .capabilities import delete_group
+
+    delete_group(group_id)
+    return jsonify(ok=True)
+
+
+@bp.route("/api/admin/users/<int:user_id>/groups", methods=["GET"])
+@api_required()
+@_errors
+def user_groups_get_api(user_id: int):
+    if not database.get_db().execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+        return jsonify(error="User not found"), 404
+    rows = database.get_db().execute(
+        "SELECT g.id, g.name, g.name_en FROM user_groups g "
+        "JOIN user_group_members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY g.name",
+        (user_id,),
+    ).fetchall()
+    return jsonify(groups=[dict(row) for row in rows], count=len(rows))
+
+
+@bp.route("/api/admin/users/<int:user_id>/groups", methods=["PUT", "POST"])
+@api_required("write")
+@_errors
+def user_groups_api(user_id: int):
+    from .capabilities import set_user_groups
+
+    value = _body()
+    set_user_groups(user_id, value.get("group_ids", []))
+    rows = database.get_db().execute(
+        "SELECT g.id, g.name, g.name_en FROM user_groups g "
+        "JOIN user_group_members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY g.name",
+        (user_id,),
+    ).fetchall()
+    return jsonify(groups=[dict(row) for row in rows])
+
+
+@bp.route("/api/admin/users/bulk/group", methods=["POST"])
+@api_required("write")
+@_errors
+def users_bulk_group_api():
+    from .capabilities import bulk_group_action
+
+    value = _body()
+    count = bulk_group_action(
+        _optional_int(value.get("group_id"), "group_id"),
+        value.get("user_ids", []),
+        value.get("action", "add"),
+    )
+    return jsonify(ok=True, count=count)
+
+
+@bp.route("/api/admin/users/<int:user_id>/usage", methods=["GET"])
+@api_required()
+@_errors
+def user_usage_get_api(user_id: int):
+    from .capabilities import usage_summary
+
+    return jsonify(usage=usage_summary(user_id))
+
+
+@bp.route("/api/admin/users/<int:user_id>/usage", methods=["POST"])
+@api_required("write")
+@_errors
+def user_usage_post_api(user_id: int):
+    from .capabilities import record_usage
+
+    value = _body()
+    usage = record_usage(
+        user_id,
+        value.get("amount_gb"),
+        value.get("reason", ""),
+        actor="api",
+        enforce_limit=_boolean(value.get("enforce_limit", True), "enforce_limit"),
+    )
+    return jsonify(usage=usage), 201
+
+
+@bp.route("/api/admin/users/<int:user_id>/subscription-events", methods=["GET"])
+@api_required()
+@_errors
+def user_subscription_events_api(user_id: int):
+    from .capabilities import subscription_events
+
+    rows = subscription_events(user_id, request.args.get("limit", 50))
+    return jsonify(events=[dict(row) for row in rows], count=len(rows))
+
+
+@bp.route("/api/admin/orders/<int:order_id>/tracking", methods=["GET"])
+@api_required()
+@_errors
+def order_tracking_api(order_id: int):
+    from .capabilities import tracking_for_order, tracking_history
+
+    tracking = tracking_for_order(order_id)
+    if tracking is None:
+        return jsonify(error="Order not found"), 404
+    return jsonify(
+        tracking=dict(tracking),
+        tracking_url=url_for("web.order_tracking", token=tracking["token"], _external=True),
+        history=_tracking_history_public(tracking_history(order_id)),
+    )
+
+
+@bp.route("/api/admin/users/export", methods=["GET"])
+@api_required()
+@_errors
+def users_export_api():
+    from .capabilities import EXPORT_FIELDS, user_export_rows
+
+    group_raw = request.args.get("group_id", "").strip()
+    group_id = _optional_int(group_raw, "group_id") if group_raw else None
+    rows = user_export_rows(request.args.get("status", ""), group_id)
+    return _csv_response("v2portal-users-filtered.csv", EXPORT_FIELDS, rows)
+
+
+@bp.route("/api/admin/users/import", methods=["POST"])
+@api_required("write")
+@_errors
+def users_import_api():
+    from .capabilities import import_users_csv
+
+    value = _body()
+    content = value.get("csv", value.get("content", ""))
+    if not isinstance(content, str):
+        raise ValueError("csv must be a string")
+    result = import_users_csv(content, commit=_boolean(value.get("commit", False), "commit"))
+    return jsonify(result=result), 200 if result["valid"] else 400
+
+
+@bp.route("/api/admin/webhooks/events", methods=["GET"])
+@api_required()
+@_errors
+def webhook_events_api():
+    from .webhooks import event_list
+
+    rows = event_list(request.args.get("limit", 50))
+    return jsonify(events=rows, count=len(rows))
+
+
+@bp.route("/api/admin/webhooks/prune", methods=["POST"])
+@api_required("write")
+@_errors
+def webhook_prune_api():
+    from .webhooks import prune_events
+
+    return jsonify(result=prune_events())
+
+
+@bp.route("/api/webhooks/<provider>", methods=["POST"])
+@_errors
+def receive_webhook_api(provider: str):
+    # This route is intentionally outside /api/admin: HMAC + timestamp + event
+    # ID are its authentication mechanism. It does not accept Bearer tokens.
+    from .webhooks import receive
+
+    return receive(provider)

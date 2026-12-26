@@ -198,7 +198,7 @@ class AdminAPITestCase(unittest.TestCase):
         self.assertIn("settings_json", columns["inbounds"])
         self.assertEqual(connection.execute("SELECT username FROM users").fetchone()[0], "alice")
         self.assertEqual(connection.execute("SELECT note FROM orders").fetchone()[0], "customer note")
-        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
         connection.close()
 
     def test_interrupted_version_three_migration_is_repaired(self):
@@ -222,12 +222,14 @@ class AdminAPITestCase(unittest.TestCase):
         with self.app.app_context():
             db.init_db()
         connection = sqlite3.connect(self.tmp / "interrupted.sqlite3")
-        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
         peer_columns = {row[1] for row in connection.execute("PRAGMA table_info(wireguard_peers)")}
         self.assertTrue({"address", "user_id", "allowed_ips", "preshared_key"} <= peer_columns)
         self.assertEqual(connection.execute("SELECT name FROM wireguard_peers").fetchone()[0], "peer")
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM settings").fetchone()[0] >= 10, True)
         self.assertEqual(connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='api_tokens'").fetchone()[0], "api_tokens")
+        for table in ("user_groups", "usage_events", "order_tracking", "order_tracking_events", "webhook_events", "webhook_replays"):
+            self.assertIsNotNone(connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
         connection.close()
 
     def test_backup_contains_database_and_rejects_unsafe_paths(self):

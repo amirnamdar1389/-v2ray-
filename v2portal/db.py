@@ -167,6 +167,90 @@ CREATE TABLE IF NOT EXISTS wireguard_peers (
     UNIQUE(server_id, public_key)
 );
 
+CREATE TABLE IF NOT EXISTS user_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    name_en TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_group_members (
+    group_id INTEGER NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    amount_gb REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT 'admin',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscription_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    event TEXT NOT NULL,
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS order_tracking (
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS order_tracking_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    payment_status TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event TEXT NOT NULL DEFAULT '',
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    response_status INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(provider, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS webhook_replays (
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY(provider, event_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_orders_tracking_insert
+AFTER INSERT ON orders
+BEGIN
+    INSERT OR IGNORE INTO order_tracking(order_id, token, created_at)
+    VALUES (NEW.id, lower(hex(randomblob(24))), NEW.created_at);
+    INSERT INTO order_tracking_events(order_id, status, payment_status, note, created_at)
+    VALUES (NEW.id, NEW.status, NEW.payment_status, '', NEW.created_at);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_orders_tracking_update
+AFTER UPDATE OF status, payment_status ON orders
+BEGIN
+    INSERT INTO order_tracking_events(order_id, status, payment_status, note, created_at)
+    VALUES (NEW.id, NEW.status, NEW.payment_status, NEW.admin_note, NEW.updated_at);
+END;
+
 """
 
 # Indexes are deliberately separate from table creation.  SQLite's
@@ -185,6 +269,13 @@ CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_telegram ON orders(telegram_id);
 CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_login_events_created ON login_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_events_user_created ON usage_events(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_subscription_events_user_created ON subscription_events(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_order_tracking_events_order ON order_tracking_events(order_id, id);
+CREATE INDEX IF NOT EXISTS idx_user_group_members_user ON user_group_members(user_id, group_id);
+CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_received ON webhook_events(provider, received_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_replays_expiry ON webhook_replays(expires_at);
 """
 
 DEFAULT_SETTINGS = {
@@ -194,6 +285,13 @@ DEFAULT_SETTINGS = {
     "language": "fa",
     "telegram_bot_username": "",
     "payment_instructions": "",
+    "webhook_secret": "",
+    "webhook_url": "",
+    "webhook_events": "order.created,order.approved",
+    "webhook_enabled": "0",
+    "webhook_ttl_seconds": "300",
+    "webhook_retention_events": "1000",
+    "webhook_retention_days": "30",
     "panel_domain": "",
     "acme_email": "",
     "tls_enabled": "0",
@@ -319,7 +417,7 @@ def _now() -> str:
 def init_db() -> None:
     db = get_db()
     # Do not leave a database marked as fully migrated if a later statement
-    # fails.  The final statement below is the only place that sets version 3.
+    # fails.  The final statement below is the only place that sets version 4.
     db.execute("PRAGMA user_version = 2")
     db.executescript(SCHEMA)
     migrate(db)
@@ -371,7 +469,19 @@ def init_db() -> None:
             "INSERT INTO admins(username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)",
             (username, generate_password_hash(password), now),
         )
-    db.execute("PRAGMA user_version = 3")
+    # Backfill tracking rows for databases created before the tracking tables
+    # were introduced.  Set-based statements avoid an N+1 startup loop.
+    db.execute(
+        "INSERT INTO order_tracking(order_id, token, created_at) "
+        "SELECT o.id, lower(hex(randomblob(24))), o.created_at FROM orders o "
+        "LEFT JOIN order_tracking t ON t.order_id = o.id WHERE t.order_id IS NULL"
+    )
+    db.execute(
+        "INSERT INTO order_tracking_events(order_id, status, payment_status, note, created_at) "
+        "SELECT o.id, o.status, o.payment_status, '', o.created_at FROM orders o "
+        "WHERE NOT EXISTS (SELECT 1 FROM order_tracking_events e WHERE e.order_id = o.id)"
+    )
+    db.execute("PRAGMA user_version = 4")
 
 
 def hash_api_token(token: str) -> str:
