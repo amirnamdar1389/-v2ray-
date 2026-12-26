@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon with context %}
+{% block title %}{{ t('login_logs') }}{% endblock %}
+{% block header %}{{ t('login_logs') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('login_logs') }}</h2><p>{{ t('login_logs_help') }}</p></div><a class="button button-secondary" href="{{ url_for('admin.login_logs_export') }}">{{ icon('download', 16) }}{{ t('download') }} CSV</a></div>
+<div class="filters"><form method="get"><div class="field"><label for="q">{{ t('search') }}</label><input id="q" name="q" value="{{ query }}"></div><div class="field"><label for="result">{{ t('result') }}</label><select id="result" name="result"><option value="">{{ t('all') }}</option><option value="success" {{ 'selected' if result == 'success' }}>{{ t('success') }}</option><option value="failed" {{ 'selected' if result == 'failed' }}>{{ t('failed') }}</option></select></div><button class="button button-secondary" type="submit">{{ icon('search', 16) }}{{ t('search') }}</button></form></div>
+<section class="section-card"><div class="table-wrap"><table><thead><tr><th>#</th><th>{{ t('username') }}</th><th>{{ t('ip_address') }}</th><th>{{ t('user_agent') }}</th><th>{{ t('result') }}</th><th>{{ t('created') }}</th></tr></thead><tbody>{% for event in events %}<tr><td>{{ event.id }}</td><td>{{ event.username }}</td><td dir="ltr">{{ event.ip_address or '—' }}</td><td class="muted">{{ event.user_agent or '—' }}</td><td>{{ t('success') if event.success else t('failed') }}</td><td>{{ event.created_at }}</td></tr>{% else %}<tr><td colspan="6"><div class="empty">{{ icon('clock', 30) }}<p>{{ t('no_data') }}</p></div></td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

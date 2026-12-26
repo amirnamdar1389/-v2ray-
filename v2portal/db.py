@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -17,6 +19,8 @@ CREATE TABLE IF NOT EXISTS admins (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin',
+    theme TEXT NOT NULL DEFAULT 'dark',
+    session_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -49,6 +53,8 @@ CREATE TABLE IF NOT EXISTS users (
     subscription_token TEXT NOT NULL UNIQUE,
     telegram_id TEXT UNIQUE,
     language TEXT NOT NULL DEFAULT 'fa',
+    notes TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -92,6 +98,10 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL DEFAULT 'pending',
     amount REAL NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT '',
+    admin_note TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'manual',
+    payment_status TEXT NOT NULL DEFAULT 'not_required',
+    payment_reference TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -104,11 +114,77 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL DEFAULT 'read',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS login_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
+    username TEXT NOT NULL,
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    success INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wireguard_servers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    interface TEXT NOT NULL UNIQUE,
+    listen_port INTEGER NOT NULL UNIQUE,
+    address TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    endpoint TEXT NOT NULL DEFAULT '',
+    dns TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    apply_status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wireguard_peers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES wireguard_servers(id) ON DELETE CASCADE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    preshared_key TEXT NOT NULL DEFAULT '',
+    allowed_ips TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(server_id, name),
+    UNIQUE(server_id, public_key)
+);
+
+"""
+
+# Indexes are deliberately separate from table creation.  SQLite's
+# CREATE TABLE IF NOT EXISTS does not add columns to an existing table, so an
+# old database must be migrated before any index referencing a new column is
+# attempted.  This also repairs databases whose user_version was already set
+# by an interrupted or older migration.
+INDEXES = r"""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wireguard_peer_user ON wireguard_peers(server_id, user_id) WHERE user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wireguard_peers_server ON wireguard_peers(server_id);
+CREATE INDEX IF NOT EXISTS idx_wireguard_servers_enabled ON wireguard_servers(enabled);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
 CREATE INDEX IF NOT EXISTS idx_credentials_user ON user_credentials(user_id);
 CREATE INDEX IF NOT EXISTS idx_credentials_inbound ON user_credentials(inbound_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_telegram ON orders(telegram_id);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_login_events_created ON login_events(created_at);
 """
 
 DEFAULT_SETTINGS = {
@@ -118,6 +194,16 @@ DEFAULT_SETTINGS = {
     "language": "fa",
     "telegram_bot_username": "",
     "payment_instructions": "",
+    "panel_domain": "",
+    "acme_email": "",
+    "tls_enabled": "0",
+    "update_available": "0",
+    "update_version": "",
+    "update_url": "",
+    "update_checked_at": "",
+    "update_error": "",
+    "installed_revision": "",
+    "repository_ref": "main",
 }
 
 
@@ -162,20 +248,66 @@ def init_app(app) -> None:
 
 
 def _ensure_column(db: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    # A fresh database has not created this table yet; SCHEMA will create it
+    # with the complete definition.  Do not attempt ALTER TABLE on a missing
+    # table when migrate() is called independently.
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    if not exists:
+        return
     columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def migrate(db: sqlite3.Connection) -> None:
-    """Add new columns without dropping data during an upgrade."""
+    """Add upgrade columns without dropping data or trusting user_version."""
     _ensure_column(db, "users", "language", "TEXT NOT NULL DEFAULT 'fa'")
     _ensure_column(db, "users", "telegram_id", "TEXT")
+    _ensure_column(db, "users", "notes", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(db, "users", "tags", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(db, "orders", "display_name", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(db, "orders", "telegram_id", "TEXT")
     _ensure_column(db, "inbounds", "settings_json", "TEXT NOT NULL DEFAULT '{}'")
-    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_unique ON users(telegram_id) WHERE telegram_id IS NOT NULL")
-    db.execute("PRAGMA user_version = 1")
+    _ensure_column(db, "admins", "theme", "TEXT NOT NULL DEFAULT 'dark'")
+    _ensure_column(db, "admins", "session_version", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(db, "orders", "admin_note", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(db, "orders", "payment_method", "TEXT NOT NULL DEFAULT 'manual'")
+    _ensure_column(db, "orders", "payment_status", "TEXT NOT NULL DEFAULT 'not_required'")
+    _ensure_column(db, "orders", "payment_reference", "TEXT NOT NULL DEFAULT ''")
+    # These tables are new in this version.  The extra definitions also make
+    # recovery possible from an interrupted development migration that created
+    # only part of a WireGuard table; normal upgrades simply no-op here.
+    for column, definition in (
+        ("name", "TEXT NOT NULL DEFAULT ''"),
+        ("interface", "TEXT NOT NULL DEFAULT ''"),
+        ("listen_port", "INTEGER NOT NULL DEFAULT 0"),
+        ("address", "TEXT NOT NULL DEFAULT ''"),
+        ("private_key", "TEXT NOT NULL DEFAULT ''"),
+        ("public_key", "TEXT NOT NULL DEFAULT ''"),
+        ("endpoint", "TEXT NOT NULL DEFAULT ''"),
+        ("dns", "TEXT NOT NULL DEFAULT ''"),
+        ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ("apply_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        _ensure_column(db, "wireguard_servers", column, definition)
+    for column, definition in (
+        ("server_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("user_id", "INTEGER"),
+        ("name", "TEXT NOT NULL DEFAULT ''"),
+        ("address", "TEXT NOT NULL DEFAULT ''"),
+        ("private_key", "TEXT NOT NULL DEFAULT ''"),
+        ("public_key", "TEXT NOT NULL DEFAULT ''"),
+        ("preshared_key", "TEXT NOT NULL DEFAULT ''"),
+        ("allowed_ips", "TEXT NOT NULL DEFAULT ''"),
+        ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        _ensure_column(db, "wireguard_peers", column, definition)
 
 
 def _now() -> str:
@@ -186,8 +318,24 @@ def _now() -> str:
 
 def init_db() -> None:
     db = get_db()
+    # Do not leave a database marked as fully migrated if a later statement
+    # fails.  The final statement below is the only place that sets version 3.
+    db.execute("PRAGMA user_version = 2")
     db.executescript(SCHEMA)
     migrate(db)
+    db.executescript(INDEXES)
+    # Keep the legacy unique index for databases whose table predates the
+    # column constraint.  If a partial legacy table already contains duplicate
+    # values, preserve them and use a non-unique lookup index instead of making
+    # the whole upgrade fail.
+    duplicate_telegram = db.execute(
+        "SELECT 1 FROM users WHERE telegram_id IS NOT NULL "
+        "GROUP BY telegram_id HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone()
+    if duplicate_telegram:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_users_telegram ON users(telegram_id)")
+    else:
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_unique ON users(telegram_id) WHERE telegram_id IS NOT NULL")
     now = _now()
     for key, value in DEFAULT_SETTINGS.items():
         db.execute(
@@ -223,7 +371,13 @@ def init_db() -> None:
             "INSERT INTO admins(username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)",
             (username, generate_password_hash(password), now),
         )
-    db.execute("PRAGMA user_version = 1")
+    db.execute("PRAGMA user_version = 3")
+
+
+def hash_api_token(token: str) -> str:
+    """Hash a bearer token with the installation secret before storing it."""
+    secret = str(current_app.config["SECRET_KEY"]).encode("utf-8")
+    return hmac.new(secret, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def audit(actor: str, action: str, detail: str = "") -> None:

@@ -1,0 +1,26 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon with context %}
+{% block title %}{{ t('server_status') }}{% endblock %}
+{% block header %}{{ t('server_status') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ info.hostname }}</h2><p>{{ info.platform }} · {{ info.architecture }}</p></div><a class="button button-secondary" href="{{ url_for('management.updates_page') }}">{{ icon('refresh', 16) }}{{ t('updates') }}</a></div>
+{% if update.available %}<div class="flash flash-success"><span>{{ t('update_available') }}: {{ update.version }}</span><a href="{{ url_for('management.updates_page') }}">{{ t('view_update') }}</a></div>{% endif %}
+<div class="stats-grid server-stats">
+  <div class="stat-card card"><span class="stat-icon">{{ icon('server') }}</span><strong class="stat-value">{{ info.cpu_count }}</strong><span class="stat-label">{{ t('cpu_cores') }}</span></div>
+  <div class="stat-card card"><span class="stat-icon">{{ icon('chart') }}</span><strong class="stat-value">{{ info.memory.used_human }}</strong><span class="stat-label">{{ t('memory_used') }} / {{ info.memory.total_human }}</span></div>
+  <div class="stat-card card"><span class="stat-icon">{{ icon('backup') }}</span><strong class="stat-value">{{ info.disk.free_human or '—' }}</strong><span class="stat-label">{{ t('disk_free') }} / {{ info.disk.total_human or '—' }}</span></div>
+  <div class="stat-card card"><span class="stat-icon">{{ icon('clock') }}</span><strong class="stat-value">{{ info.uptime_seconds|round(0)|int if info.uptime_seconds is not none else '—' }}</strong><span class="stat-label">{{ t('uptime_seconds') }}</span></div>
+</div>
+<div class="dashboard-grid">
+<section class="section-card"><div class="card-header"><h3>{{ t('service_status') }}</h3></div><div class="detail-grid">
+<div class="detail-item"><span>Xray config</span><strong>{{ 'OK' if info.xray_config_exists else t('not_ready') }}</strong></div>
+<div class="detail-item"><span>Xray binary</span><strong>{{ 'OK' if info.xray_binary_exists else t('not_ready') }}</strong></div>
+<div class="detail-item"><span>TLS certificate</span><strong>{{ 'OK' if info.tls_certificate_exists else t('not_configured') }}</strong></div>
+<div class="detail-item"><span>WireGuard</span><strong>{{ info.wireguard_servers }} {{ t('servers') }} · {{ 'tools' if info.wireguard_available else t('not_installed') }}</strong></div>
+<div class="detail-item"><span>{{ t('public_host') }}</span><strong dir="ltr">{{ info.public_host or '—' }}</strong></div>
+<div class="detail-item"><span>{{ t('panel_port') }}</span><strong>{{ info.panel_port }}</strong></div>
+</div></section>
+<section class="section-card"><div class="card-header"><h3>{{ t('network') }}</h3></div><div class="detail-grid"><div class="detail-item"><span>{{ t('load_average') }}</span><strong>{{ info.load_average|join(', ') if info.load_average else '—' }}</strong></div><div class="detail-item"><span>{{ t('python') }}</span><strong>{{ info.python }}</strong></div></div><p class="small">{{ t('network_addresses') }}</p><div class="code-block" dir="ltr">{{ info.network_addresses|join('\n') or '—' }}</div></section>
+</div>
+<p class="small muted">{{ t('server_info_help') }}</p>
+{% endblock %}

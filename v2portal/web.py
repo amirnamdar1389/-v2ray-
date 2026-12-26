@@ -28,6 +28,7 @@ from . import db as database
 from .auth import csrf_token, init_auth, login_required, rate_limit
 from .config import ROOT_DIR, Settings
 from .i18n import t
+from .operations import update_user_details
 from .services import (
     approve_order,
     create_inbound,
@@ -36,7 +37,6 @@ from .services import (
     dashboard_stats,
     delete_user,
     iso_now,
-    normalise_expiry,
     reject_order,
     rotate_subscription,
     set_user_status,
@@ -89,6 +89,21 @@ def _parse_plan(value: str | None) -> int | None:
     return plan_id
 
 
+def _record_login(admin_id: int | None, username: str, success: bool) -> None:
+    database.get_db().execute(
+        "INSERT INTO login_events(admin_id, username, ip_address, user_agent, success, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            admin_id,
+            (username or "")[:64],
+            (request.remote_addr or "")[:80],
+            (request.user_agent.string or "")[:500],
+            1 if success else 0,
+            iso_now(),
+        ),
+    )
+
+
 def _parse_settings(value: str) -> dict:
     try:
         parsed = json.loads(value or "{}")
@@ -107,12 +122,23 @@ def inject_globals():
     if language not in {"fa", "en"}:
         language = "fa"
         session["lang"] = language
+    admin = g.get("admin")
+    theme = admin["theme"] if admin and admin["theme"] in {"dark", "light"} else session.get("theme", "dark")
+    if theme not in {"dark", "light"}:
+        theme = "dark"
+    update = None
+    if admin:
+        from .updates import status as update_status
+
+        update = update_status()
     return {
         "t": t,
         "csrf_token": csrf_token,
-        "current_admin": g.get("admin"),
+        "current_admin": admin,
         "current_language": language,
+        "current_theme": theme,
         "app_version": current_version(),
+        "update": update,
     }
 
 
@@ -120,7 +146,6 @@ def current_version() -> str:
     return __version__
 
 
-@bp.after_request
 def security_headers(response: Response) -> Response:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -134,14 +159,17 @@ def security_headers(response: Response) -> Response:
     )
     if request.is_secure or current_secure_cookies():
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    if request.endpoint and request.endpoint.startswith("web.") and request.endpoint not in {
+    endpoint = request.endpoint or ""
+    public_web = {
         "web.subscription",
         "web.subscription_json",
+        "web.wireguard_subscription",
         "web.health",
         "web.buy",
         "web.login",
         "web.language",
-    }:
+    }
+    if endpoint.startswith(("admin.", "management.", "api.")) or (endpoint.startswith("web.") and endpoint not in public_web):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -166,6 +194,7 @@ def login():
     next_url = _safe_next(request.values.get("next"))
     if request.method == "POST":
         if not rate_limit("login", limit=8, window=60):
+            _record_login(None, request.form.get("username", ""), False)
             flash(t("invalid_login"), "error")
         else:
             username = request.form.get("username", "").strip()
@@ -174,13 +203,30 @@ def login():
                 "SELECT * FROM admins WHERE username = ?", (username,)
             ).fetchone()
             if admin and check_password_hash(admin["password_hash"], password):
+                _record_login(admin["id"], username, True)
                 session.clear()
                 session["admin_id"] = admin["id"]
+                session["session_version"] = admin["session_version"]
                 session["lang"] = database.setting("language", "fa")
+                session["theme"] = admin["theme"]
                 session["csrf_token"] = csrf_token()
                 return redirect(next_url or url_for("web.dashboard"))
+            _record_login(admin["id"] if admin else None, username, False)
             flash(t("invalid_login"), "error")
     return render_template("login.html", next_url=next_url)
+
+
+@bp.route("/theme/<mode>")
+def theme(mode: str):
+    if mode not in {"dark", "light"}:
+        abort(404)
+    destination = _safe_next(request.args.get("next")) or url_for("web.dashboard" if g.get("admin") else "web.buy")
+    session["theme"] = mode
+    admin = g.get("admin")
+    if admin:
+        database.get_db().execute("UPDATE admins SET theme = ? WHERE id = ?", (mode, admin["id"]))
+        database.audit("admin", "admin.theme", f"admin_id={admin['id']} theme={mode}")
+    return redirect(destination)
 
 
 @bp.route("/logout", methods=["POST"])
@@ -200,12 +246,17 @@ def dashboard():
         "SELECT o.*, p.name AS plan_name FROM orders o LEFT JOIN plans p ON p.id = o.plan_id "
         "ORDER BY o.id DESC LIMIT 6"
     ).fetchall()
+    from .server_info import server_info
+    from .updates import status as update_status
+
     return render_template(
         "dashboard.html",
         stats=stats,
         recent_users=recent_users,
         recent_orders=recent_orders,
         xray_ready=Path(current_xray_config()).exists(),
+        info=server_info(),
+        update=update_status(),
     )
 
 
@@ -221,12 +272,16 @@ def users():
     db = database.get_db()
     query = request.args.get("q", "").strip()[:100]
     status = request.args.get("status", "").strip()
+    tag = request.args.get("tag", "").strip()[:100]
     sql = "SELECT u.*, p.name AS plan_name FROM users u LEFT JOIN plans p ON p.id = u.plan_id"
     clauses = []
     params: list = []
     if query:
-        clauses.append("(u.username LIKE ? OR u.display_name LIKE ?)")
-        params.extend([f"%{query}%", f"%{query}%"])
+        clauses.append("(u.username LIKE ? OR u.display_name LIKE ? OR u.tags LIKE ? OR u.notes LIKE ?)")
+        params.extend([f"%{query}%", f"%{query}%", f"%{query}%", f"%{query}%"])
+    if tag:
+        clauses.append("u.tags LIKE ?")
+        params.append(f"%{tag}%")
     if status in {"pending", "active", "disabled", "expired"}:
         clauses.append("u.status = ?")
         params.append(status)
@@ -234,7 +289,7 @@ def users():
         sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY u.id DESC"
     rows = db.execute(sql, params).fetchall()
-    return render_template("users.html", users=rows, query=query, status=status)
+    return render_template("users.html", users=rows, query=query, status=status, tag=tag)
 
 
 @bp.route("/users/new", methods=["GET", "POST"])
@@ -249,7 +304,10 @@ def user_new():
                 status=request.form.get("status", "active"),
                 expires_at=request.form.get("expires_at"),
                 telegram_id=request.form.get("telegram_id", "").strip() or None,
+                language=request.form.get("language", "fa"),
                 data_limit_gb=request.form.get("data_limit_gb", "0") or 0,
+                notes=request.form.get("notes", ""),
+                tags=request.form.get("tags", ""),
             )
             flash(t("user_created"), "success")
             return redirect(url_for("web.user_detail", user_id=user_id))
@@ -269,6 +327,16 @@ def user_detail(user_id: int):
         (user_id,),
     ).fetchall()
     orders = db.execute("SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()
+    from .wireguard import public_peer
+
+    wireguard_peers = [
+        public_peer(row)
+        for row in db.execute(
+            "SELECT p.*, s.name AS server_name, s.endpoint, s.listen_port FROM wireguard_peers p "
+            "JOIN wireguard_servers s ON s.id = p.server_id WHERE p.user_id = ? ORDER BY p.id",
+            (user_id,),
+        ).fetchall()
+    ]
     subscription_url = url_for("web.subscription", token=user["subscription_token"], _external=True)
     return render_template(
         "user_detail.html",
@@ -278,6 +346,7 @@ def user_detail(user_id: int):
         subscription_url=subscription_url,
         active=user_is_active(user),
         plans=_plans(),
+        wireguard_peers=wireguard_peers,
     )
 
 
@@ -287,35 +356,21 @@ def user_edit(user_id: int):
     user = _user_or_404(user_id)
     if request.method == "POST":
         try:
-            new_status = request.form.get("status", user["status"])
-            if new_status not in {"pending", "active", "disabled", "expired"}:
-                raise ValueError("Invalid user status")
-            expires_at = normalise_expiry(request.form.get("expires_at"))
-            plan_id = _parse_plan(request.form.get("plan_id"))
-            if plan_id is not None and not database.get_db().execute(
-                "SELECT 1 FROM plans WHERE id = ?", (plan_id,)
-            ).fetchone():
-                raise ValueError("Invalid plan")
-            data_limit = max(0, float(request.form.get("data_limit_gb", "0") or 0))
-            db = database.get_db()
-            db.execute(
-                "UPDATE users SET display_name = ?, status = ?, plan_id = ?, expires_at = ?, "
-                "data_limit_gb = ?, updated_at = ? WHERE id = ?",
-                (
-                    request.form.get("display_name", "").strip()[:120],
-                    new_status,
-                    plan_id,
-                    expires_at,
-                    data_limit,
-                    iso_now(),
-                    user_id,
-                ),
+            update_user_details(
+                user_id,
+                display_name=request.form.get("display_name", ""),
+                status=request.form.get("status", user["status"]),
+                plan_id=_parse_plan(request.form.get("plan_id")),
+                expires_at=request.form.get("expires_at"),
+                data_limit_gb=request.form.get("data_limit_gb", "0") or 0,
+                telegram_id=request.form.get("telegram_id", "").strip() or None,
+                language=request.form.get("language", user["language"]),
+                notes=request.form.get("notes", user["notes"]),
+                tags=request.form.get("tags", user["tags"]),
             )
-            database.audit("admin", "user.updated", f"user_id={user_id}")
-            regenerate_xray()
             flash(t("settings_saved"), "success")
             return redirect(url_for("web.user_detail", user_id=user_id))
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
             flash(str(exc), "error")
     return render_template("user_form.html", plans=_plans(), form=request.form, user=user)
 
@@ -553,6 +608,7 @@ def settings_page():
 
 @bp.route("/buy", methods=["GET", "POST"])
 def buy():
+    instructions = database.setting("payment_instructions", "")
     if request.method == "POST":
         if not rate_limit("buy", limit=5, window=300):
             flash(t("required"), "error")
@@ -564,12 +620,39 @@ def buy():
                 request.form.get("display_name", ""),
                 request.form.get("telegram_id", "").strip() or None,
                 request.form.get("note", ""),
+                payment_method=request.form.get("payment_method", "manual"),
+                payment_reference=request.form.get("payment_reference", ""),
             )
             return render_template("buy.html", plans=_plans(), success=True, order_id=order_id), 201
         except (ValueError, TypeError) as exc:
             flash(str(exc), "error")
-    instructions = database.setting("payment_instructions", "")
     return render_template("buy.html", plans=_plans(), success=False, instructions=instructions)
+
+
+@bp.route("/s/<token>/wireguard/<int:peer_id>")
+def wireguard_subscription(token: str, peer_id: int):
+    user = database.get_db().execute(
+        "SELECT * FROM users WHERE subscription_token = ?", (token,)
+    ).fetchone()
+    if not user or not user_is_active(user):
+        abort(404)
+    peer = database.get_db().execute(
+        "SELECT p.*, s.enabled AS server_enabled FROM wireguard_peers p "
+        "JOIN wireguard_servers s ON s.id = p.server_id WHERE p.id = ? AND p.user_id = ?",
+        (peer_id, user["id"]),
+    ).fetchone()
+    if not peer or not peer["enabled"] or not peer["server_enabled"]:
+        abort(404)
+    from .wireguard import peer_config
+
+    try:
+        config = peer_config(peer["server_id"], peer_id)
+    except ValueError:
+        abort(404)
+    response = Response(config, mimetype="text/plain; charset=utf-8")
+    response.headers["Content-Disposition"] = f"attachment; filename=wg-peer-{peer_id}.conf"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.route("/s/<token>")
@@ -589,12 +672,39 @@ def subscription(token: str):
 
 def subscription_json_for_user(user: sqlite3.Row) -> Response:
     links = subscription_links(user["id"])
+    wireguard = []
+    rows = database.get_db().execute(
+        "SELECT p.id, p.name, s.name AS server_name FROM wireguard_peers p "
+        "JOIN wireguard_servers s ON s.id = p.server_id "
+        "WHERE p.user_id = ? AND p.enabled = 1 AND s.enabled = 1 ORDER BY p.id",
+        (user["id"],),
+    ).fetchall()
+    from .wireguard import peer_config
+
+    for row in rows:
+        try:
+            config = peer_config(
+                database.get_db().execute("SELECT server_id FROM wireguard_peers WHERE id = ?", (row["id"],)).fetchone()["server_id"],
+                row["id"],
+            )
+        except (ValueError, TypeError):
+            continue
+        wireguard.append(
+            {
+                "peer_id": row["id"],
+                "name": row["name"],
+                "server": row["server_name"],
+                "config": config,
+                "config_url": url_for("web.wireguard_subscription", token=user["subscription_token"], peer_id=row["id"], _external=True),
+            }
+        )
     return jsonify(
         {
             "username": user["username"],
             "status": "active" if user_is_active(user) else user["status"],
             "expires_at": user["expires_at"],
             "links": links,
+            "wireguard": wireguard,
         }
     )
 
@@ -670,6 +780,14 @@ def create_app(test_config: dict | None = None) -> Flask:
     database.init_app(app)
     init_auth(app)
     app.register_blueprint(bp)
+    from .admin import bp as admin_bp
+    from .api import bp as api_bp
+    from .management import bp as management_bp
+
+    app.register_blueprint(admin_bp)
+    app.register_blueprint(api_bp)
+    app.register_blueprint(management_bp)
+    app.after_request(security_headers)
 
     @app.errorhandler(500)
     def internal_error(_error):

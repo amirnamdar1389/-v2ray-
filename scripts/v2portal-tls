@@ -1,0 +1,357 @@
+#!/usr/bin/python3
+"""Root-only, argument-validated TLS operations for the V2PORTAL panel."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}$"
+)
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+NGINX_DIR = Path("/etc/nginx/sites-available")
+NGINX_ENABLED = Path("/etc/nginx/sites-enabled")
+ACME_WEBROOT = "/var/www/v2portal-acme"
+
+
+def run(command: list[str]) -> None:
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+    if result.returncode:
+        message = (result.stderr or result.stdout or "command failed").strip()
+        raise RuntimeError(message[-1800:])
+
+
+def identifier(value: str) -> str:
+    value = value.strip().lower().rstrip(".")
+    try:
+        # Certbot's IP certificate flow uses the same identifier in the
+        # --ip-address option and in the lineage directory name.
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    if not DOMAIN_RE.fullmatch(value):
+        raise ValueError("Invalid DNS name or IP address")
+    return value
+
+
+def is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def email(value: str) -> str:
+    value = value.strip()
+    if value and (len(value) > 254 or not EMAIL_RE.fullmatch(value)):
+        raise ValueError("Invalid ACME email")
+    return value
+
+
+def _panel_port() -> int:
+    try:
+        port = int(os.getenv("V2PORTAL_PANEL_PORT", "9091"))
+    except ValueError as exc:
+        raise ValueError("Invalid panel port") from exc
+    if not 1024 <= port <= 65535:
+        raise ValueError("Invalid panel port")
+    return port
+
+
+def _write_nginx_config(config: str) -> None:
+    NGINX_DIR.mkdir(parents=True, exist_ok=True)
+    NGINX_ENABLED.mkdir(parents=True, exist_ok=True)
+    destination = NGINX_DIR / "v2portal"
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(config, encoding="utf-8")
+    temporary.chmod(0o644)
+    os.replace(temporary, destination)
+    link = NGINX_ENABLED / "v2portal"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(destination)
+
+
+def write_nginx(domain: str) -> None:
+    domain = identifier(domain)
+    if is_ip(domain):
+        write_ip_nginx(domain)
+        return
+    port = _panel_port()
+    config = f"""server {{
+    listen 80;
+    listen [::]:80;
+    server_name {domain};
+    location / {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }}
+}}
+"""
+    _write_nginx_config(config)
+
+
+def write_ip_nginx(name: str, tls: bool = False) -> None:
+    """Write the explicit Nginx vhost used by Certbot's IP webroot flow."""
+    name = identifier(name)
+    if not is_ip(name):
+        raise ValueError("An IP identifier is required")
+    port = _panel_port()
+    url_host = f"[{name}]" if ":" in name else name
+    http = f"""server {{
+    listen 80;
+    listen [::]:80;
+    server_name {name};
+    location ^~ /.well-known/acme-challenge/ {{
+        root {ACME_WEBROOT};
+        default_type text/plain;
+        try_files $uri =404;
+    }}
+"""
+    if tls:
+        http += f"""    location / {{
+        return 301 https://{url_host}$request_uri;
+    }}
+}}
+server {{
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {name};
+    ssl_certificate /etc/letsencrypt/live/{name}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{name}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location ^~ /.well-known/acme-challenge/ {{
+        root {ACME_WEBROOT};
+        default_type text/plain;
+        try_files $uri =404;
+    }}
+    location / {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }}
+}}
+"""
+    else:
+        http += f"""    location / {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }}
+}}
+"""
+    _write_nginx_config(http)
+
+
+def _certbot_path() -> str:
+    certbot = shutil.which("certbot")
+    if not certbot:
+        raise RuntimeError("Certbot is not installed")
+    if not certbot.startswith("/") or any(char.isspace() for char in certbot):
+        raise RuntimeError("Certbot path must be absolute and contain no whitespace")
+    return certbot
+
+
+def certbot_supports_ip_webroot(certbot: str) -> bool:
+    result = subprocess.run(
+        [certbot, "--version"], capture_output=True, text=True, check=False, timeout=15
+    )
+    if result.returncode:
+        raise RuntimeError("Could not determine the Certbot version")
+    match = re.search(r"\bcertbot\s+(\d+)\.(\d+)(?:\.\d+)?\b", result.stdout, re.IGNORECASE)
+    if not match:
+        raise RuntimeError("Could not parse the Certbot version")
+    return tuple(int(part) for part in match.groups()) >= (5, 4)
+
+
+def ip_certbot_command(certbot: str, name: str, acme_email: str = "") -> list[str]:
+    name = identifier(name)
+    if not is_ip(name):
+        raise ValueError("An IP identifier is required")
+    command = [
+        certbot,
+        "certonly",
+        "--webroot",
+        "--webroot-path",
+        ACME_WEBROOT,
+        "--ip-address",
+        name,
+        "--preferred-profile",
+        "shortlived",
+        "--cert-name",
+        name,
+        "--non-interactive",
+        "--agree-tos",
+        "--preferred-challenges",
+        "http",
+        "--deploy-hook",
+        "/etc/letsencrypt/renewal-hooks/deploy/v2portal-nginx",
+    ]
+    if acme_email:
+        command.extend(["--email", acme_email])
+    return command
+
+
+def install_deploy_hook() -> None:
+    nginx = shutil.which("nginx")
+    systemctl = shutil.which("systemctl")
+    if not nginx or not systemctl:
+        raise RuntimeError("Nginx and systemctl are required for the renewal hook")
+    hook_dir = Path("/etc/letsencrypt/renewal-hooks/deploy")
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    hook = hook_dir / "v2portal-nginx"
+    hook.write_text(
+        f"#!/bin/sh\nset -eu\n{nginx} -t\n{systemctl} reload nginx\n", encoding="utf-8"
+    )
+    hook.chmod(0o755)
+
+
+def install_timer(certbot: str) -> None:
+    if not certbot.startswith("/") or any(char.isspace() for char in certbot):
+        raise ValueError("Certbot path must be absolute and contain no whitespace")
+    service = Path("/etc/systemd/system/v2portal-certbot-renewal.service")
+    timer = Path("/etc/systemd/system/v2portal-certbot-renewal.timer")
+    service.parent.mkdir(parents=True, exist_ok=True)
+    service.write_text(
+        "[Unit]\nDescription=V2PORTAL Certbot renewal\n\n[Service]\nType=oneshot\n"
+        f"ExecStart={certbot} renew -q\n",
+        encoding="utf-8",
+    )
+    timer.write_text(
+        "[Unit]\nDescription=V2PORTAL certificate renewal\n\n[Timer]\n"
+        "OnCalendar=*-*-* 00:00:00\nOnCalendar=*-*-* 12:00:00\nPersistent=true\n\n"
+        "[Install]\nWantedBy=timers.target\n",
+        encoding="utf-8",
+    )
+    service.chmod(0o644)
+    timer.chmod(0o644)
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "v2portal-certbot-renewal.timer"])
+
+
+def _restore_nginx(
+    destination: Path,
+    previous: bytes | None,
+    link: Path,
+    previous_link,
+    previous_link_data: bytes | None = None,
+) -> None:
+    if previous is not None:
+        destination.write_bytes(previous)
+        destination.chmod(0o644)
+    else:
+        destination.unlink(missing_ok=True)
+    if previous_link is not None:
+        link.unlink(missing_ok=True)
+        link.symlink_to(previous_link)
+    elif previous_link_data is not None:
+        link.unlink(missing_ok=True)
+        link.write_bytes(previous_link_data)
+    elif link.exists() or link.is_symlink():
+        # The new vhost was linked during this attempt; remove it when there
+        # was no link before the attempt.
+        link.unlink(missing_ok=True)
+
+
+def configure(domain: str, acme_email: str) -> None:
+    domain = identifier(domain)
+    acme_email = email(acme_email)
+    destination = NGINX_DIR / "v2portal"
+    link = NGINX_ENABLED / "v2portal"
+    previous = destination.read_bytes() if destination.is_file() else None
+    previous_link = os.readlink(link) if link.is_symlink() else None
+    previous_link_data = (
+        link.read_bytes()
+        if link.exists() and not link.is_symlink() and link.is_file()
+        else None
+    )
+    try:
+        certbot = _certbot_path()
+        write_nginx(domain)
+        run(["nginx", "-t"])
+        run(["systemctl", "enable", "nginx"])
+        run(["systemctl", "restart", "nginx"])
+        if is_ip(domain):
+            if not certbot_supports_ip_webroot(certbot):
+                raise RuntimeError("IP TLS requires Certbot 5.4 or newer")
+            install_deploy_hook()
+            run(ip_certbot_command(certbot, domain, acme_email))
+            fullchain = Path(f"/etc/letsencrypt/live/{domain}/fullchain.pem")
+            privkey = Path(f"/etc/letsencrypt/live/{domain}/privkey.pem")
+            if not fullchain.is_file() or not privkey.is_file():
+                raise RuntimeError("Certbot did not create the expected IP certificate lineage")
+            write_ip_nginx(domain, tls=True)
+        else:
+            command = [certbot, "--nginx", "-d", domain, "--non-interactive", "--agree-tos", "--redirect"]
+            if acme_email:
+                command.extend(["--email", acme_email])
+            run(command)
+        install_timer(certbot)
+        run(["nginx", "-t"])
+        run(["systemctl", "reload", "nginx"])
+    except Exception:
+        # Do not leave an HTTP-only replacement in place when issuance fails.
+        # Restore the last known configuration and make a best-effort reload.
+        try:
+            _restore_nginx(destination, previous, link, previous_link, previous_link_data)
+            run(["nginx", "-t"])
+            run(["systemctl", "reload", "nginx"])
+        except Exception:
+            pass
+        raise
+
+
+def renew(domain: str) -> None:
+    domain = identifier(domain)
+    certbot = _certbot_path()
+    run([certbot, "renew", "--cert-name", domain, "--non-interactive"])
+    run(["nginx", "-t"])
+    run(["systemctl", "reload", "nginx"])
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: this helper must run as root through the restricted sudo rule", file=sys.stderr)
+        return 1
+    if len(sys.argv) < 2:
+        print("usage: v2portal-tls configure IDENTIFIER [EMAIL] | renew IDENTIFIER | status IDENTIFIER", file=sys.stderr)
+        return 2
+    action = sys.argv[1]
+    if action == "configure" and len(sys.argv) in {3, 4}:
+        configure(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else "")
+    elif action == "renew" and len(sys.argv) == 3:
+        renew(sys.argv[2])
+    elif action == "status" and len(sys.argv) == 3:
+        domain = identifier(sys.argv[2])
+        fullchain = Path(f"/etc/letsencrypt/live/{domain}/fullchain.pem")
+        print(json.dumps({"domain": domain, "issued": fullchain.is_file()}))
+    else:
+        print("invalid arguments", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)

@@ -74,6 +74,16 @@ def _changed() -> None:
         current_app.logger.error("Xray regeneration failed: %s", exc)
 
 
+def _sync_wireguard_access(user_id: int) -> None:
+    """Best-effort peer synchronization without making Xray/user workflows depend on WG."""
+    try:
+        from .wireguard import provision_user_peers
+
+        provision_user_peers(user_id)
+    except Exception as exc:  # WireGuard is optional; the config remains reviewable.
+        current_app.logger.error("WireGuard access synchronization failed for user %s: %s", user_id, exc)
+
+
 def _validate_username(username: str) -> str:
     username = (username or "").strip()
     if not USERNAME_RE.fullmatch(username):
@@ -141,6 +151,8 @@ def create_user(
     telegram_id: str | None = None,
     language: str = "fa",
     data_limit_gb: float = 0,
+    notes: str = "",
+    tags: str = "",
 ) -> int:
     username = _validate_username(username)
     if status not in {"pending", "active", "disabled", "expired"}:
@@ -154,8 +166,8 @@ def create_user(
     try:
         cursor = db.execute(
             "INSERT INTO users(username, display_name, status, plan_id, expires_at, data_limit_gb, "
-            "subscription_token, telegram_id, language, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "subscription_token, telegram_id, language, notes, tags, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 username,
                 (display_name or "").strip()[:120],
@@ -166,6 +178,8 @@ def create_user(
                 secrets.token_urlsafe(32),
                 str(telegram_id) if telegram_id else None,
                 language,
+                (notes or "")[:2000],
+                (tags or "")[:500],
                 iso_now(),
                 iso_now(),
             ),
@@ -174,6 +188,12 @@ def create_user(
         raise ValueError("Username or Telegram ID already exists") from exc
     user_id = int(cursor.lastrowid)
     create_credentials_for_user(user_id)
+    try:
+        from .wireguard import provision_user_peers
+
+        provision_user_peers(user_id)
+    except Exception as exc:  # WireGuard is optional; keep the user workflow usable.
+        current_app.logger.error("WireGuard peer provisioning failed for user %s: %s", user_id, exc)
     audit("system", "user.created", f"user_id={user_id} username={username}")
     _changed()
     return user_id
@@ -317,6 +337,7 @@ def set_user_status(user_id: int, status: str) -> None:
         (status, iso_now(), user_id),
     )
     audit("admin", "user.status", f"user_id={user_id} status={status}")
+    _sync_wireguard_access(user_id)
     _changed()
 
 
@@ -344,6 +365,7 @@ def upgrade_user(user_id: int, plan_id: int) -> None:
         (plan_id, expires_at, float(plan["data_limit_gb"]), iso_now(), user_id),
     )
     audit("admin", "user.upgraded", f"user_id={user_id} plan_id={plan_id}")
+    _sync_wireguard_access(user_id)
     _changed()
 
 
@@ -369,8 +391,13 @@ def create_order(
     display_name: str = "",
     telegram_id: str | None = None,
     note: str = "",
+    payment_method: str = "manual",
+    payment_reference: str = "",
 ) -> int:
     username = _validate_username(username)
+    if payment_method not in {"manual", "card_to_card"}:
+        raise ValueError("Invalid payment method")
+    payment_reference = (payment_reference or "").strip()[:120]
     db = get_db()
     plan = db.execute("SELECT * FROM plans WHERE id = ? AND active = 1", (plan_id,)).fetchone()
     if not plan:
@@ -380,9 +407,11 @@ def create_order(
         user = db.execute("SELECT * FROM users WHERE telegram_id = ?", (str(telegram_id),)).fetchone()
     if user is None:
         user = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    payment_status = "pending" if payment_method == "card_to_card" else "not_required"
     cursor = db.execute(
-        "INSERT INTO orders(user_id, plan_id, username, display_name, telegram_id, status, amount, note, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+        "INSERT INTO orders(user_id, plan_id, username, display_name, telegram_id, status, amount, note, "
+        "payment_method, payment_status, payment_reference, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
         (
             user["id"] if user else None,
             plan_id,
@@ -391,6 +420,9 @@ def create_order(
             str(telegram_id) if telegram_id else None,
             float(plan["price"]),
             (note or "")[:500],
+            payment_method,
+            payment_status,
+            payment_reference,
             iso_now(),
             iso_now(),
         ),
@@ -413,6 +445,8 @@ def approve_order(order_id: int) -> None:
         raise ValueError("Order not found")
     if order["status"] != "pending":
         raise ValueError("Only pending orders can be approved")
+    if order["payment_method"] == "card_to_card" and order["payment_status"] != "verified":
+        raise ValueError("Verify the card-to-card payment before approving this order")
     plan = db.execute("SELECT * FROM plans WHERE id = ?", (order["plan_id"],)).fetchone()
     if not plan:
         raise ValueError("Order plan no longer exists")
@@ -443,6 +477,7 @@ def approve_order(order_id: int) -> None:
         "UPDATE orders SET status = 'approved', user_id = ?, updated_at = ? WHERE id = ?",
         (user["id"], iso_now(), order_id),
     )
+    _sync_wireguard_access(user["id"])
     audit("admin", "order.approved", f"order_id={order_id} user_id={user['id']}")
     _changed()
     try:
@@ -453,6 +488,29 @@ def approve_order(order_id: int) -> None:
         current_app.logger.info("Telegram approval notification skipped: %s", exc)
 
 
+def set_order_payment(order_id: int, action: str, reference: str = "") -> None:
+    """Record an administrator's manual card-to-card verification decision."""
+    db = get_db()
+    order = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if order is None:
+        raise ValueError("Order not found")
+    if order["payment_method"] != "card_to_card":
+        raise ValueError("This order does not use card-to-card payment")
+    if order["status"] != "pending":
+        raise ValueError("Only pending orders can have their payment reviewed")
+    if action not in {"verify", "reject"}:
+        raise ValueError("Payment action must be verify or reject")
+    reference = (reference or "").strip()[:120]
+    if action == "verify" and not reference and not order["payment_reference"]:
+        raise ValueError("A bank reference or payment note is required for verification")
+    status = "verified" if action == "verify" else "rejected"
+    db.execute(
+        "UPDATE orders SET payment_status = ?, payment_reference = ?, admin_note = ?, updated_at = ? WHERE id = ?",
+        (status, reference or order["payment_reference"], (reference or order["admin_note"])[:500], iso_now(), order_id),
+    )
+    audit("admin", f"order.payment_{status}", f"order_id={order_id}")
+
+
 def reject_order(order_id: int, note: str = "") -> None:
     db = get_db()
     order = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
@@ -461,7 +519,7 @@ def reject_order(order_id: int, note: str = "") -> None:
     if order["status"] != "pending":
         raise ValueError("Only pending orders can be rejected")
     db.execute(
-        "UPDATE orders SET status = 'rejected', note = ?, updated_at = ? WHERE id = ?",
+        "UPDATE orders SET status = 'rejected', admin_note = ?, updated_at = ? WHERE id = ?",
         ((note or "")[:500], iso_now(), order_id),
     )
     audit("admin", "order.rejected", f"order_id={order_id}")
@@ -480,6 +538,7 @@ def dashboard_stats() -> dict:
         "users": db.execute("SELECT COUNT(*) FROM users").fetchone()[0],
         "active_users": active_users,
         "inbounds": db.execute("SELECT COUNT(*) FROM inbounds WHERE enabled = 1").fetchone()[0],
+        "wireguard_servers": db.execute("SELECT COUNT(*) FROM wireguard_servers WHERE enabled = 1").fetchone()[0],
         "pending_orders": db.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()[0],
         "revenue": db.execute("SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status = 'approved'").fetchone()[0],
     }

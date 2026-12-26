@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('api_tokens') }}{% endblock %}
+{% block header %}{{ t('api_tokens') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('api_tokens') }}</h2><p>{{ t('api_tokens_help') }}</p></div></div>
+{% if new_token %}<section class="section-card"><div class="card-header"><h3>{{ t('token_created') }}</h3></div><p>{{ t('token_once_help') }}</p><div class="subscription-box"><input id="new-api-token" readonly value="{{ new_token }}" dir="ltr"><button class="button button-secondary" type="button" data-copy-target="#new-api-token" data-copied-label="{{ t('copied') }}">{{ icon('copy', 16) }}{{ t('copy') }}</button></div></section>{% endif %}
+<div class="dashboard-grid">
+<section class="section-card"><div class="card-header"><h3>{{ t('create_api_token') }}</h3></div><form method="post">{{ csrf() }}<div class="field"><label for="name">{{ t('name') }}</label><input id="name" name="name" required maxlength="80"></div><div class="field"><label for="scope">{{ t('scope') }}</label><select id="scope" name="scope"><option value="read">{{ t('read_scope') }}</option><option value="write">{{ t('write_scope') }}</option><option value="admin">{{ t('admin_scope') }}</option></select></div><button class="button" type="submit">{{ icon('plus', 16) }}{{ t('create_api_token') }}</button></form></section>
+<section class="section-card"><div class="card-header"><h3>{{ t('api_examples') }}</h3></div><p class="small">{{ t('api_examples_help') }}</p><pre class="code-block" dir="ltr">curl -H "Authorization: Bearer TOKEN" \
+  https://YOUR_HOST/api/admin/stats</pre></section>
+</div>
+<section class="section-card"><div class="table-wrap"><table><thead><tr><th>{{ t('name') }}</th><th>{{ t('scope') }}</th><th>{{ t('created') }}</th><th>{{ t('last_used') }}</th><th>{{ t('status') }}</th><th>{{ t('actions') }}</th></tr></thead><tbody>{% for token in tokens %}<tr><td>{{ token.name }}</td><td>{{ t(token.scope ~ '_scope') }}</td><td>{{ token.created_at }}</td><td>{{ token.last_used_at or t('never') }}</td><td>{{ t('revoked') if token.revoked_at else t('active') }}</td><td>{% if not token.revoked_at %}<form method="post" action="{{ url_for('admin.api_token_revoke', token_id=token.id) }}">{{ csrf() }}<button class="button button-danger button-small" type="submit">{{ t('revoke') }}</button></form>{% else %}<span class="muted">—</span>{% endif %}</td></tr>{% else %}<tr><td colspan="6"><div class="empty">{{ t('no_data') }}</div></td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

@@ -67,7 +67,10 @@ class Settings:
         self.admin_password = os.getenv("V2PORTAL_ADMIN_PASSWORD", "")
         self.public_host = os.getenv("V2PORTAL_PUBLIC_HOST", "")
         self.domain = os.getenv("V2PORTAL_DOMAIN", "")
-        self.trust_proxy = env_bool("V2PORTAL_TRUST_PROXY", bool(self.domain))
+        self.ip_address = os.getenv("V2PORTAL_IP_ADDRESS", "")
+        self.acme_email = os.getenv("V2PORTAL_ACME_EMAIL", "")
+        self.tls_enabled = env_bool("V2PORTAL_ENABLE_TLS", False)
+        self.trust_proxy = env_bool("V2PORTAL_TRUST_PROXY", bool(self.domain or self.ip_address))
         self.telegram_token = os.getenv("V2PORTAL_TELEGRAM_TOKEN", "")
         self.telegram_admin_ids = {
             item.strip()
@@ -76,6 +79,18 @@ class Settings:
         }
         self.reload_xray = env_bool("V2PORTAL_RELOAD_XRAY", False)
         self.secure_cookies = env_bool("V2PORTAL_SECURE_COOKIES", False)
+        self.wireguard_apply = env_bool("V2PORTAL_WIREGUARD_APPLY", False)
+        self.wireguard_validate = env_bool("V2PORTAL_WIREGUARD_VALIDATE", True)
+        self.wireguard_helper = os.getenv("V2PORTAL_WIREGUARD_HELPER", "/usr/local/sbin/v2portal-wireguard")
+        self.wireguard_use_sudo = env_bool("V2PORTAL_WIREGUARD_USE_SUDO", False)
+        self.tls_helper = os.getenv("V2PORTAL_TLS_HELPER", "/usr/local/sbin/v2portal-tls")
+        self.tls_use_sudo = env_bool("V2PORTAL_TLS_USE_SUDO", False)
+        self.update_check_enabled = env_bool("V2PORTAL_UPDATE_CHECK", False)
+        self.repository_url = os.getenv(
+            "V2PORTAL_REPO_URL", "https://github.com/amirnamdar1389/-v2ray-.git"
+        )
+        self.repository_ref = os.getenv("V2PORTAL_REPO_REF", "main")
+        self.installed_revision = os.getenv("V2PORTAL_INSTALLED_REVISION", "")
         self.version = __version__
 
     def _panel_port(self) -> int:
@@ -118,10 +133,23 @@ class Settings:
             "ADMIN_PASSWORD": self.admin_password,
             "PUBLIC_HOST": self.public_host,
             "DOMAIN": self.domain,
+            "IP_ADDRESS": self.ip_address,
+            "ACME_EMAIL": self.acme_email,
+            "TLS_ENABLED": self.tls_enabled,
             "TRUST_PROXY": self.trust_proxy,
             "TELEGRAM_TOKEN": self.telegram_token,
             "TELEGRAM_ADMIN_IDS": self.telegram_admin_ids,
             "RELOAD_XRAY": self.reload_xray,
+            "WIREGUARD_APPLY": self.wireguard_apply,
+            "WIREGUARD_VALIDATE": self.wireguard_validate,
+            "WIREGUARD_HELPER": self.wireguard_helper,
+            "WIREGUARD_USE_SUDO": self.wireguard_use_sudo,
+            "TLS_HELPER": self.tls_helper,
+            "TLS_USE_SUDO": self.tls_use_sudo,
+            "UPDATE_CHECK_ENABLED": self.update_check_enabled,
+            "REPOSITORY_URL": self.repository_url,
+            "REPOSITORY_REF": self.repository_ref,
+            "INSTALLED_REVISION": self.installed_revision,
             "SESSION_COOKIE_SECURE": self.secure_cookies,
             "SESSION_COOKIE_HTTPONLY": True,
             "SESSION_COOKIE_SAMESITE": "Lax",

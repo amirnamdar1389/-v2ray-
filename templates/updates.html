@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('updates') }}{% endblock %}
+{% block header %}{{ t('updates') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('updates') }}</h2><p>{{ t('updates_help') }}</p></div></div>
+<section class="section-card"><div class="card-header"><h3>{{ t('version') }}</h3><span class="badge {{ 'badge-pending' if update.available else 'badge-active' }}">{{ t('update_available') if update.available else t('up_to_date') }}</span></div>
+<div class="detail-grid"><div class="detail-item"><span>{{ t('current_version') }}</span><strong>{{ update.current_version }}</strong></div><div class="detail-item"><span>{{ t('installed_revision') }}</span><strong dir="ltr">{{ update.installed_revision or '—' }}</strong></div><div class="detail-item"><span>{{ t('repository_ref') }}</span><strong>{{ update.repository_ref }}</strong></div><div class="detail-item"><span>{{ t('last_updated') }}</span><strong>{{ update.checked_at or '—' }}</strong></div></div>
+{% if update.available %}<div class="instructions"><strong>{{ t('update_available') }}: {{ update.version }}</strong><br><a href="{{ update.url }}" target="_blank" rel="noopener noreferrer">{{ t('open_update') }}</a></div>{% endif %}
+{% if update.error %}<p class="flash-error">{{ update.error }}</p>{% endif %}
+<form method="post" action="{{ url_for('management.updates_check') }}" class="form-actions">{{ csrf() }}<button class="button" type="submit">{{ icon('refresh', 16) }}{{ t('check_now') }}</button></form>
+<p class="small">{{ t('update_timer_help') }}</p></section>
+{% endblock %}

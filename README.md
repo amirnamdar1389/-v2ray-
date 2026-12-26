@@ -3,8 +3,8 @@
 A private Xray administration panel with SQLite, a bilingual responsive UI,
 subscriptions, sales orders and an optional Telegram sales bot.
 
-> **Scope:** this repository is a working core, not a claim of “1000 features”.
-> The features listed below are implemented and tested. Payment-gateway
+> **Scope:** this repository is a working core, not a claim of a fixed feature
+> count. The features listed below are implemented and tested. Payment-gateway
 > automation, custom billing providers and additional modules can be added
 > without changing the installer or database location.
 
@@ -18,6 +18,10 @@ subscriptions, sales orders and an optional Telegram sales bot.
 - Admin login with hashed passwords, CSRF protection, login rate limiting,
   secure session cookies and security headers.
 - Dashboard, users, plans, orders, settings and audit log.
+- Administrative password/session controls, login logs, scoped API tokens,
+  Bearer-protected JSON endpoints, CSV exports and SQLite backups.
+- Bulk user/order actions, credential rotation and per-user notes/tags.
+- Light and dark themes with Persian and English labels.
 - User status/level management: pending, active, disabled and expired.
 - VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, mixed and Dokodemo-door
   inbound configuration generation.
@@ -34,17 +38,24 @@ subscriptions, sales orders and an optional Telegram sales bot.
   status, subscription delivery, support and admin order commands.
 - Persian and English UI and bot messages; RTL/LTR layouts.
 - Local Vazirmatn font files and inline SVG icons (no icon font dependency).
-- Nginx reverse proxy and optional Certbot/Let's Encrypt configuration.
+- Nginx reverse proxy and optional Certbot/Let's Encrypt configuration for
+  DNS names and IP identifiers (see the certificate notes below).
 - Atomic Xray config replacement and `xray run -test` validation when the
   binary is available.
 - Non-destructive upgrades: code is updated while SQLite data is preserved.
+- Server telemetry, cached GitHub revision notifications and a daily update timer.
+- Panel-managed DNS/TLS through a restricted privileged helper.
+- WireGuard server/peer management, X25519 keys, wg-quick configs and per-user
+  client configuration downloads.
+- Manual card-to-card payment verification before order activation.
 
 ## Requirements
 
 - Ubuntu 22.04/24.04 or Debian 12+ with `systemd` and `apt`.
 - Root access for installation.
 - A public server IP for direct panel access, or a DNS domain for Nginx.
-- Outbound HTTPS access to GitHub, PyPI and (for Telegram) api.telegram.org.
+- Outbound HTTPS access to GitHub, PyPI, Let's Encrypt (for certificate
+  issuance) and (for Telegram) api.telegram.org.
 
 ## One-command installation
 
@@ -78,8 +89,29 @@ sudo env \
   bash install.sh
 ```
 
-Without a domain, the panel listens on port **9091** by default. To choose a
-random panel port instead:
+### IP addresses and short-lived certificates
+
+An IP identifier can be supplied instead of a DNS name:
+
+```bash
+sudo env \
+  V2PORTAL_IP_ADDRESS=192.0.2.10 \
+  V2PORTAL_ENABLE_TLS=1 \
+  V2PORTAL_ACME_EMAIL=admin@example.com \
+  bash install.sh
+```
+
+IP issuance requires a publicly reachable HTTP-01 endpoint and **Certbot 5.4+**
+(`V2PORTAL_CERTBOT_BIN` can select a newer binary). The installer uses webroot
+validation with the `shortlived` profile, configures Nginx to use the Certbot
+live certificate paths, installs a root-owned reload hook, and schedules
+`certbot renew` twice daily. Let's Encrypt IP certificates use that profile and
+are valid for **160 hours**, so renewal and public reachability are essential.
+This is installer support, not a claim that live ACME issuance or production
+TLS has been tested here; use a staging dry run before relying on it.
+
+Without a domain or IP identifier, the panel listens on port **9091** by
+default. To choose a random panel port instead:
 
 ```bash
 sudo env V2PORTAL_PANEL_PORT=random bash install.sh
@@ -100,7 +132,9 @@ Bot commands:
 
 - `/start` — menu
 - `/plans` — active plans
-- `/buy <plan_id>` — create a purchase request
+- `/buy <plan_id>` — create a manual purchase request
+- `/buy <plan_id> card` — create a card-to-card request awaiting bank-reference verification
+- Admin: `/pay <order_id> <bank_reference>` — verify a card-to-card payment before approval
 - `/my` or `/status` — own status and subscription
 - `/support` — configured support link
 - `/lang fa` or `/lang en` — message language
@@ -130,8 +164,9 @@ Other paths:
 /usr/local/bin/v2portal                operator CLI
 ```
 
-Default panel URL: `http://SERVER_IP:9091`. If a domain is configured, use
-`https://panel.example.com` after TLS is issued.
+Default panel URL: `http://SERVER_IP:9091`. If a domain or IP identifier is
+configured, use the corresponding HTTPS URL after TLS is issued (IPv6 URLs use
+brackets, for example `https://[2001:db8::10]`).
 
 ## Management and upgrades
 
@@ -139,6 +174,9 @@ Default panel URL: `http://SERVER_IP:9091`. If a domain is configured, use
 v2portal status
 v2portal restart
 v2portal logs 100
+v2portal update-check
+v2portal wireguard-status
+v2portal tls-status
 sudo /opt/v2portal/install.sh --upgrade
 ```
 
@@ -171,11 +209,63 @@ expired users cannot read their subscription. Dokodemo-door is generated as
 an Xray inbound but has no standard client subscription link; mixed inbounds
 can be consumed through HTTP/SOCKS-compatible clients.
 
+## Server, updates, TLS and WireGuard
+
+This revision adds real administrative modules rather than a feature-count
+claim:
+
+- `/server` shows hostname, platform, CPU/load, memory, disk, uptime, network
+  addresses and service readiness. It does not expose passwords or private keys.
+- `/updates` compares the installed Git revision with the configured GitHub
+  branch. The installer records `V2PORTAL_INSTALLED_REVISION` and installs a
+  daily `v2portal-update.timer`; an administrator can also choose **Check now**.
+- `/tls` manages a DNS name and ACME email through the fixed root helper
+  `/usr/local/sbin/v2portal-tls`. DNS must point to the server and HTTP-01 must
+  be publicly reachable. The installer's separate IP webroot flow remains
+  available for IP identifiers. A panel action is not a claim that a live ACME
+  certificate was issued in a test environment.
+- `/wireguard` creates real X25519 keys, server/peer addresses, AllowedIPs and
+  wg-quick configuration. Peers can be linked to users and their client
+  `.conf` files can be downloaded. The installer installs `wireguard` and
+  `wireguard-tools`; applying a server uses the restricted
+  `/usr/local/sbin/v2portal-wireguard` helper and a per-server systemd unit.
+  Open the selected UDP port in the host/cloud firewall and set a public
+  Endpoint before distributing a client configuration.
+
+WireGuard is a separate kernel interface, not an Xray inbound. Private keys are
+never included in administrative list payloads. The database and staging
+configuration are protected files; keep backups encrypted and off-server.
+Configuration generation and key validation are tested locally. A live kernel
+interface, firewall, and client handshake still require testing on the target
+server with `wg`/`wg-quick` and a real client.
+
+No third-party tunnel provider (Cloudflare Tunnel, FRP, Tailscale, etc.) is
+silently enabled or represented as connected. WireGuard is the implemented
+tunnel in this revision; a provider-specific tunnel needs its own credentials,
+webhook/configuration and an explicit installation step.
+
+## API and card-to-card orders
+
+Administrative Bearer tokens are created at `/api-tokens`; only their HMAC hash
+is stored. `read`, `write`, and privileged `admin` scopes are separated so a
+normal write token cannot apply root services. See [docs/API.md](docs/API.md)
+for authentication, scopes, examples,
+server/update/TLS/WireGuard endpoints and error behavior.
+
+The public purchase form supports manual review and card-to-card orders. A
+card-to-card order remains `pending` until an administrator records a verified
+bank reference at `/orders`; approval is rejected by the service until that
+verification exists. This is an auditable manual workflow, not an automatic
+bank integration or a fabricated payment confirmation.
+
+The interface footer includes the requested brand text: **طراحی و توسعه دهنده تیم پورتال نامدار، فتحی**.
+
 ## Security and operations notes
 
 - Keep `/etc/v2portal/config.env` and the initial credentials file private.
-- Use HTTPS and a domain for production. The default direct listener is
-  `0.0.0.0:9091`; restrict it with UFW/cloud firewall if Nginx is used.
+- Use HTTPS for production and keep the certificate renewal path reachable.
+  The default direct listener is `0.0.0.0:9091`; restrict it with UFW/cloud
+  firewall if Nginx is used.
 - If UFW is active, allow the Xray high-port range (`20000:45000`) for both
   TCP and UDP as required by your inbound design.
 - SQLite is appropriate for a single-server panel. Use PostgreSQL if you need

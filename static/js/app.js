@@ -14,7 +14,7 @@
     }
   };
 
-  document.querySelectorAll('[data-copy]').forEach((button) => {
+  document.querySelectorAll('[data-copy], [data-copy-target]').forEach((button) => {
     button.addEventListener('click', async () => {
       const target = button.dataset.copyTarget
         ? document.querySelector(button.dataset.copyTarget)
@@ -44,5 +44,18 @@
 
   document.querySelectorAll('.flash').forEach((flash) => {
     window.setTimeout(() => flash.classList.add('flash-leave'), 5000);
+  });
+
+  // Keep the page responsive while making long form submissions visibly busy.
+  document.querySelectorAll('form').forEach((form) => {
+    form.addEventListener('submit', (event) => {
+      if (event.defaultPrevented || !form.checkValidity()) return;
+      document.body.classList.add('is-loading');
+      form.setAttribute('aria-busy', 'true');
+    });
+  });
+  window.addEventListener('pageshow', () => {
+    document.body.classList.remove('is-loading');
+    document.querySelectorAll('form[aria-busy]').forEach((form) => form.removeAttribute('aria-busy'));
   });
 })();

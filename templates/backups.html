@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% from '_macros.html' import icon, csrf with context %}
+{% block title %}{{ t('backups') }}{% endblock %}
+{% block header %}{{ t('backups') }}{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h2>{{ t('backups') }}</h2><p>{{ t('backups_help') }}</p></div><form method="post">{{ csrf() }}<button class="button" type="submit">{{ icon('download', 16) }}{{ t('create_backup') }}</button></form></div>
+<section class="section-card"><div class="table-wrap"><table><thead><tr><th>{{ t('name') }}</th><th>{{ t('size') }}</th><th>{{ t('created') }}</th><th>{{ t('actions') }}</th></tr></thead><tbody>{% for backup in backups %}<tr><td><code>{{ backup.name }}</code></td><td>{{ (backup.stat().st_size / 1024)|round(1) }} KB</td><td>{{ backup.name[9:24] }}</td><td><a class="button button-ghost button-small" href="{{ url_for('admin.backup_download', filename=backup.name) }}">{{ icon('download', 14) }}{{ t('download') }}</a></td></tr>{% else %}<tr><td colspan="4"><div class="empty">{{ icon('server', 30) }}<p>{{ t('no_data') }}</p></div></td></tr>{% endfor %}</tbody></table></div><p class="field-help" style="margin-top:14px">{{ t('backup_location_help') }}</p></section>
+{% endblock %}

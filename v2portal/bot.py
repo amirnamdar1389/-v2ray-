@@ -10,7 +10,7 @@ import time
 
 from .db import get_db, setting
 from .i18n import translate
-from .services import approve_order, create_order, reject_order
+from .services import approve_order, create_order, reject_order, set_order_payment
 from .telegram import TelegramAPI, subscription_url
 
 log = logging.getLogger("v2portal.telegram")
@@ -70,13 +70,21 @@ def _my_message(telegram_id: int, language: str) -> str:
     return f"{_text(language, 'status')}: {_text(language, user['status'])}"
 
 
-def _purchase(api: TelegramAPI, chat_id: int, telegram_id: int, plan_id: int, language: str) -> None:
+def _purchase(
+    api: TelegramAPI,
+    chat_id: int,
+    telegram_id: int,
+    plan_id: int,
+    language: str,
+    payment_method: str = "manual",
+) -> None:
     try:
         order_id = create_order(
             plan_id,
             f"tg_{telegram_id}",
             str(telegram_id),
             str(telegram_id),
+            payment_method=payment_method,
         )
         api.send_message(chat_id, f"Order #{order_id} · {_text(language, 'order_pending')}")
     except (ValueError, TypeError) as exc:
@@ -114,11 +122,13 @@ def _handle_message(api: TelegramAPI, message: dict) -> None:
         message_text, keyboard = _plans_message(language)
         api.send_message(chat_id, message_text, keyboard)
     elif command == "/buy":
-        if not argument.isdigit():
+        parts = argument.split()
+        if not parts or not parts[0].isdigit() or len(parts) > 2 or (len(parts) > 1 and parts[1] not in {"card", "card_to_card"}):
             message_text, keyboard = _plans_message(language)
-            api.send_message(chat_id, message_text, keyboard)
+            api.send_message(chat_id, message_text + "\nUsage: /buy <plan_id> [card]", keyboard)
             return
-        _purchase(api, chat_id, telegram_id, int(argument), language)
+        payment_method = "card_to_card" if len(parts) > 1 else "manual"
+        _purchase(api, chat_id, telegram_id, int(parts[0]), language, payment_method)
     elif command in {"/my", "/status"}:
         api.send_message(chat_id, _my_message(telegram_id, language))
     elif command == "/support":
@@ -132,6 +142,16 @@ def _handle_message(api: TelegramAPI, message: dict) -> None:
     elif _is_admin(telegram_id) and command == "/orders":
         orders = get_db().execute("SELECT * FROM orders WHERE status = 'pending' ORDER BY id DESC LIMIT 10").fetchall()
         api.send_message(chat_id, "\n".join(f"#{row['id']} · {row['username']} · {row['plan_id']}" for row in orders) or _text(language, "no_data"))
+    elif _is_admin(telegram_id) and command == "/pay":
+        payment_parts = argument.split(" ", 1)
+        if not payment_parts[0].isdigit() or len(payment_parts) != 2:
+            api.send_message(chat_id, "Usage: /pay <order_id> <bank_reference>")
+            return
+        try:
+            set_order_payment(int(payment_parts[0]), "verify", payment_parts[1])
+            api.send_message(chat_id, "Payment verified; approve the order when ready.")
+        except ValueError as exc:
+            api.send_message(chat_id, str(exc))
     elif _is_admin(telegram_id) and command in {"/approve", "/reject"} and argument.isdigit():
         try:
             if command == "/approve":

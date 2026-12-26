@@ -30,7 +30,8 @@ V2PORTAL installer
 Useful environment variables:
   V2PORTAL_REF=main                   Git branch/tag to install
   V2PORTAL_REPO_URL=https://github.com/amirnamdar1389/-v2ray-.git
-  V2PORTAL_DOMAIN=panel.example.com   Optional Nginx reverse proxy domain
+  V2PORTAL_DOMAIN=panel.example.com   Optional Nginx reverse proxy DNS name
+  V2PORTAL_IP_ADDRESS=192.0.2.10      Optional IP identifier (IPv4 or IPv6)
   V2PORTAL_PANEL_PORT=9091            Or: random
   V2PORTAL_ADMIN_USER=admin
   V2PORTAL_ADMIN_PASSWORD=...         Optional; generated when omitted
@@ -38,12 +39,19 @@ Useful environment variables:
   V2PORTAL_TELEGRAM_ADMIN_IDS=123,456 Optional Telegram admin IDs
   V2PORTAL_ENABLE_TLS=1               Optional Let's Encrypt through Certbot
   V2PORTAL_ACME_EMAIL=admin@example.com
+  V2PORTAL_CERTBOT_BIN=/usr/bin/certbot  Optional newer Certbot binary
+                                      IP TLS requires Certbot 5.4+ and HTTP-01
   V2PORTAL_SKIP_SERVICES=1            Install files without starting services (testing)
   V2PORTAL_SKIP_XRAY=1                Panel-only installation (testing)
   V2PORTAL_XRAY_VERSION=latest        Or a release tag such as v26.12.22
   V2PORTAL_XRAY_ASSET=Xray-linux-64.zip
   V2PORTAL_XRAY_SHA256=...            Optional archive checksum override
   V2PORTAL_XRAY_REQUIRE_SHA256=1      Fail if no checksum can be verified
+  V2PORTAL_WIREGUARD_APPLY=1          Apply WireGuard through the restricted root helper
+  V2PORTAL_WIREGUARD_USE_SUDO=1       Use sudo -n for the root helper
+  V2PORTAL_TLS_USE_SUDO=1             Use sudo -n for panel TLS operations
+  V2PORTAL_UPDATE_CHECK=1             Check the configured GitHub ref daily
+  V2PORTAL_REPO_REF=main              Branch used by update checks and upgrades
 EOF
       exit 0 ;;
     *) die "Unknown argument: $arg" ;;
@@ -55,7 +63,7 @@ DATA_DIR="${V2PORTAL_DATA_DIR:-/var/lib/v2portal}"
 CONFIG_DIR="${V2PORTAL_CONFIG_DIR:-/etc/v2portal}"
 CONFIG_FILE="$CONFIG_DIR/config.env"
 REPO_URL="${V2PORTAL_REPO_URL:-https://github.com/amirnamdar1389/-v2ray-.git}"
-REPO_REF="${V2PORTAL_REF:-main}"
+REPO_REF="${V2PORTAL_REF:-${V2PORTAL_REPO_REF:-main}}"
 [[ "$APP_DIR" == "/" || "$APP_DIR" == "/home/user/-v2ray-" ]] && die "Refusing unsafe application directory: $APP_DIR"
 
 if [[ "$MODE" == "status" ]]; then
@@ -85,8 +93,13 @@ fi
 
 PANEL_PORT="${V2PORTAL_PANEL_PORT:-9091}"
 DOMAIN="${V2PORTAL_DOMAIN:-}"
+IP_ADDRESS="${V2PORTAL_IP_ADDRESS:-}"
+ACME_EMAIL="${V2PORTAL_ACME_EMAIL:-}"
 ADMIN_USER="${V2PORTAL_ADMIN_USER:-admin}"
 PUBLIC_HOST="${V2PORTAL_PUBLIC_HOST:-$DOMAIN}"
+if [[ -z "$PUBLIC_HOST" && -n "$IP_ADDRESS" ]]; then
+  PUBLIC_HOST="$IP_ADDRESS"
+fi
 if [[ -z "$PUBLIC_HOST" ]]; then
   PUBLIC_HOST="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 fi
@@ -104,7 +117,7 @@ log "Installing operating-system dependencies"
 apt-get update -y
 apt-get install -y --no-install-recommends \
   ca-certificates curl git unzip rsync sqlite3 nginx ufw \
-  python3 python3-venv python3-pip
+  python3 python3-venv python3-pip wireguard wireguard-tools sudo
 
 log "Preparing directories and service account"
 if ! id v2portal >/dev/null 2>&1; then
@@ -220,6 +233,12 @@ else
   SOURCE_DIR="$TEMP_SOURCE/repo"
 fi
 [[ -f "$SOURCE_DIR/v2portal/web.py" ]] || die "Source does not contain v2portal/web.py"
+INSTALLED_REVISION=""
+if command -v git >/dev/null 2>&1 && git -C "$SOURCE_DIR" rev-parse HEAD >/dev/null 2>&1; then
+  INSTALLED_REVISION="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+elif [[ -f "$CONFIG_FILE" ]]; then
+  INSTALLED_REVISION="${V2PORTAL_INSTALLED_REVISION:-}"
+fi
 if [[ "$SOURCE_DIR" != "$APP_DIR" ]]; then
   log "Copying source to $APP_DIR"
   rsync -a --delete \
@@ -254,20 +273,90 @@ else
   SECRET_KEY="${V2PORTAL_SECRET_KEY:-${SECRET_KEY:-}}"
   PANEL_PORT="${V2PORTAL_PANEL_PORT:-$PANEL_PORT}"
   DOMAIN="${V2PORTAL_DOMAIN:-$DOMAIN}"
+  IP_ADDRESS="${V2PORTAL_IP_ADDRESS:-$IP_ADDRESS}"
+  ACME_EMAIL="${V2PORTAL_ACME_EMAIL:-$ACME_EMAIL}"
   PUBLIC_HOST="${V2PORTAL_PUBLIC_HOST:-$PUBLIC_HOST}"
   ADMIN_USER="${V2PORTAL_ADMIN_USER:-$ADMIN_USER}"
 fi
-if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
-  die "Invalid domain; use a DNS name such as panel.example.com"
+canonical_ip() {
+  python3 - "$1" <<'PY'
+import ipaddress
+import sys
+try:
+    print(str(ipaddress.ip_address(sys.argv[1].strip())))
+except ValueError:
+    raise SystemExit(1)
+PY
+}
+
+canonical_domain() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+value = sys.argv[1].strip().lower().rstrip('.')
+pattern = r'^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+if not re.fullmatch(pattern, value):
+    raise SystemExit(1)
+print(value)
+PY
+}
+
+# A DNS name and an IP identifier are deliberately mutually exclusive for one
+# panel virtual host.  Accept an IP in V2PORTAL_DOMAIN as a convenience for
+# existing configurations, while retaining V2PORTAL_IP_ADDRESS as the explicit
+# interface for new installations.  Canonical values keep Certbot lineage
+# paths identical between the installer and the privileged helper.
+DOMAIN_IP=""
+if [[ -n "$DOMAIN" ]] && DOMAIN_IP="$(canonical_ip "$DOMAIN" 2>/dev/null)"; then
+  if [[ -n "$IP_ADDRESS" ]]; then
+    CANONICAL_IP="$(canonical_ip "$IP_ADDRESS")" || die "Invalid IP address: $IP_ADDRESS"
+    [[ "$CANONICAL_IP" == "$DOMAIN_IP" ]] || die "V2PORTAL_DOMAIN and V2PORTAL_IP_ADDRESS identify different hosts"
+  fi
+  IP_ADDRESS="$DOMAIN_IP"
+  DOMAIN=""
+elif [[ -n "$DOMAIN" ]]; then
+  DOMAIN="$(canonical_domain "$DOMAIN")" || die "Invalid domain; use a DNS name such as panel.example.com"
 fi
+if [[ -n "$IP_ADDRESS" ]]; then
+  IP_ADDRESS="$(canonical_ip "$IP_ADDRESS")" || die "Invalid IP address: $IP_ADDRESS"
+  [[ -z "$DOMAIN" ]] || die "Configure either V2PORTAL_DOMAIN or V2PORTAL_IP_ADDRESS, not both"
+  TLS_KIND="ip"
+  TLS_IDENTIFIER="$IP_ADDRESS"
+elif [[ -n "$DOMAIN" ]]; then
+  TLS_KIND="domain"
+  TLS_IDENTIFIER="$DOMAIN"
+else
+  TLS_KIND=""
+  TLS_IDENTIFIER=""
+fi
+# Infer TLS only for older config files that did not record the flag.  Use the
+# canonical identifier so an existing certificate is not missed on upgrade.
+if [[ -z "${V2PORTAL_ENABLE_TLS:-}" && -n "$TLS_IDENTIFIER" && -f "/etc/letsencrypt/live/$TLS_IDENTIFIER/fullchain.pem" ]]; then
+  ENABLE_TLS=1
+fi
+TLS_URL_HOST="$TLS_IDENTIFIER"
+if [[ "$TLS_KIND" == "ip" && "$TLS_URL_HOST" == *:* ]]; then
+  TLS_URL_HOST="[$TLS_URL_HOST]"
+fi
+PUBLIC_URL_HOST="$PUBLIC_HOST"
+if [[ "$PUBLIC_HOST" == *:* && "$PUBLIC_HOST" != \[*\] ]]; then
+  PUBLIC_URL_HOST="[$PUBLIC_HOST]"
+fi
+CERT_NAME="$TLS_IDENTIFIER"
+ACME_WEBROOT="/var/www/v2portal-acme"
+DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/v2portal-nginx"
 [[ "$PUBLIC_HOST" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "Invalid public host"
 [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] || die "Invalid panel port: $PANEL_PORT"
 (( PANEL_PORT >= 1024 && PANEL_PORT <= 65535 )) || die "Panel port must be 1024–65535"
 if [[ -z "$ADMIN_PASSWORD" || -z "$SECRET_KEY" ]]; then
   die "Existing configuration is incomplete; restore config.env or remove it for a new install"
 fi
-if [[ "$ENABLE_TLS" == "1" && -z "$DOMAIN" ]]; then die "TLS requires V2PORTAL_DOMAIN"; fi
-if [[ "$ENABLE_TLS" == "1" && -z "${V2PORTAL_ACME_EMAIL:-}" ]]; then die "TLS requires V2PORTAL_ACME_EMAIL"; fi
+if [[ "$ENABLE_TLS" == "1" && -z "$TLS_IDENTIFIER" ]]; then die "TLS requires V2PORTAL_DOMAIN or V2PORTAL_IP_ADDRESS"; fi
+if [[ "$ENABLE_TLS" == "1" && -z "$ACME_EMAIL" ]]; then
+  if [[ ! -f "/etc/letsencrypt/live/$TLS_IDENTIFIER/fullchain.pem" && ! -f "/etc/letsencrypt/renewal/$TLS_IDENTIFIER.conf" ]]; then
+    die "TLS requires V2PORTAL_ACME_EMAIL for a new certificate"
+  fi
+fi
 SECURE_COOKIES=0
 [[ "$ENABLE_TLS" == "1" ]] && SECURE_COOKIES=1
 write_env() {
@@ -289,12 +378,25 @@ V2PORTAL_ADMIN_USER=$ADMIN_USER
 V2PORTAL_ADMIN_PASSWORD=$ADMIN_PASSWORD
 V2PORTAL_SECRET_KEY=$SECRET_KEY
 V2PORTAL_DOMAIN=$DOMAIN
+V2PORTAL_IP_ADDRESS=$IP_ADDRESS
+V2PORTAL_ENABLE_TLS=$ENABLE_TLS
+V2PORTAL_ACME_EMAIL=$ACME_EMAIL
 V2PORTAL_PUBLIC_HOST=$PUBLIC_HOST
 V2PORTAL_TELEGRAM_TOKEN=${V2PORTAL_TELEGRAM_TOKEN:-}
 V2PORTAL_TELEGRAM_ADMIN_IDS=${V2PORTAL_TELEGRAM_ADMIN_IDS:-}
 V2PORTAL_RELOAD_XRAY=$([[ "$SKIP_XRAY" == "1" ]] && printf 0 || printf 1)
 V2PORTAL_SECURE_COOKIES=$SECURE_COOKIES
-V2PORTAL_TRUST_PROXY=$([[ -n "$DOMAIN" ]] && printf 1 || printf 0)
+V2PORTAL_TRUST_PROXY=$([[ -n "$TLS_IDENTIFIER" ]] && printf 1 || printf 0)
+V2PORTAL_REPO_URL=$REPO_URL
+V2PORTAL_REPO_REF=$REPO_REF
+V2PORTAL_INSTALLED_REVISION=${INSTALLED_REVISION:-${V2PORTAL_INSTALLED_REVISION:-}}
+V2PORTAL_UPDATE_CHECK=${V2PORTAL_UPDATE_CHECK:-1}
+V2PORTAL_WIREGUARD_APPLY=${V2PORTAL_WIREGUARD_APPLY:-1}
+V2PORTAL_WIREGUARD_VALIDATE=${V2PORTAL_WIREGUARD_VALIDATE:-1}
+V2PORTAL_WIREGUARD_HELPER=${V2PORTAL_WIREGUARD_HELPER:-/usr/local/sbin/v2portal-wireguard}
+V2PORTAL_WIREGUARD_USE_SUDO=${V2PORTAL_WIREGUARD_USE_SUDO:-1}
+V2PORTAL_TLS_HELPER=${V2PORTAL_TLS_HELPER:-/usr/local/sbin/v2portal-tls}
+V2PORTAL_TLS_USE_SUDO=${V2PORTAL_TLS_USE_SUDO:-1}
 V2PORTAL_WORKERS=2
 V2PORTAL_THREADS=4
 EOF
@@ -303,11 +405,19 @@ chown root:root "$CONFIG_FILE"
 chmod 600 "$CONFIG_FILE"
 chown -R v2portal:v2portal "$DATA_DIR"
 chmod 700 "$DATA_DIR"
+install -d -o v2portal -g v2portal -m 0700 "$DATA_DIR/wireguard"
+install -d -m 0755 /etc/wireguard
+
+# The panel calls only these fixed helpers through a restricted sudoers rule.
+# They validate every argument and never invoke a user-supplied shell command.
+install -m 0755 "$APP_DIR/scripts/v2portal-tls" /usr/local/sbin/v2portal-tls
+install -m 0755 "$APP_DIR/scripts/v2portal-wireguard" /usr/local/sbin/v2portal-wireguard
+install -m 0440 "$APP_DIR/scripts/v2portal-sudoers" /etc/sudoers.d/v2portal
 
 CREDENTIALS_FILE="$CONFIG_DIR/initial-credentials.txt"
 if [[ "$NEW_INSTALL" == "1" ]]; then
   PANEL_SCHEME="http"; [[ "$ENABLE_TLS" == "1" ]] && PANEL_SCHEME="https"
-  if [[ -n "$DOMAIN" ]]; then PANEL_URL="$PANEL_SCHEME://$DOMAIN"; else PANEL_URL="http://$PUBLIC_HOST:$PANEL_PORT"; fi
+  if [[ -n "$TLS_IDENTIFIER" ]]; then PANEL_URL="$PANEL_SCHEME://$TLS_URL_HOST"; else PANEL_URL="http://$PUBLIC_URL_HOST:$PANEL_PORT"; fi
   printf 'V2PORTAL initial login\nusername: %s\npassword: %s\npanel: %s\n' \
     "$ADMIN_USER" "$ADMIN_PASSWORD" "$PANEL_URL" > "$CREDENTIALS_FILE"
   chown root:root "$CREDENTIALS_FILE"; chmod 600 "$CREDENTIALS_FILE"
@@ -325,10 +435,257 @@ with app.app_context():
 print("SQLite and Xray configuration initialized")
 PY
 
+# Nginx and Certbot integration.  IP certificates cannot be installed by the
+# Certbot nginx plugin, so IP installations use webroot issuance followed by an
+# explicit Nginx configuration and a deploy hook which reloads the live symlink.
+write_nginx_http_config() {
+  local server_name="$1"
+  cat > /etc/nginx/sites-available/v2portal <<NGINX
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $server_name;
+    location / {
+        proxy_pass http://127.0.0.1:$PANEL_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX
+}
+
+write_nginx_ip_http_config() {
+  local server_name="$1"
+  cat > /etc/nginx/sites-available/v2portal <<NGINX
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $server_name;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_WEBROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:$PANEL_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX
+}
+
+write_nginx_ip_tls_config() {
+  local server_name="$1"
+  local cert_name="$2"
+  local url_host="$3"
+  cat > /etc/nginx/sites-available/v2portal <<NGINX
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $server_name;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_WEBROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        return 301 https://$url_host\$request_uri;
+    }
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $server_name;
+    ssl_certificate /etc/letsencrypt/live/$cert_name/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$cert_name/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_WEBROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:$PANEL_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX
+}
+
+install_acme_deploy_hook() {
+  local nginx_bin systemctl_bin
+  nginx_bin="$(command -v nginx || true)"
+  systemctl_bin="$(command -v systemctl || true)"
+  [[ -n "$nginx_bin" && -n "$systemctl_bin" ]] || die "Cannot create the Nginx renewal hook"
+  install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+  cat > "$DEPLOY_HOOK" <<HOOK
+#!/bin/sh
+set -eu
+$nginx_bin -t
+$systemctl_bin reload nginx
+HOOK
+  chown root:root "$DEPLOY_HOOK"
+  chmod 0755 "$DEPLOY_HOOK"
+}
+
+certbot_supports_ip_webroot() {
+  local version
+  version="$("${CERTBOT_BIN:-/nonexistent}" --version 2>/dev/null | awk 'NR == 1 {print $2}')"
+  python3 - "$version" <<'PY'
+import sys
+try:
+    parts = tuple(int(part) for part in sys.argv[1].split(".")[:2])
+    if len(parts) == 1:
+        parts += (0,)
+except (ValueError, IndexError):
+    raise SystemExit(1)
+raise SystemExit(0 if parts >= (5, 4) else 1)
+PY
+}
+
+prepare_certbot() {
+  local candidate
+  if [[ -z "${V2PORTAL_CERTBOT_BIN:-}" ]]; then
+    if [[ "$TLS_KIND" == "domain" ]]; then
+      apt-get install -y --no-install-recommends certbot python3-certbot-nginx
+    else
+      apt-get install -y --no-install-recommends certbot
+    fi
+  fi
+  candidate="${V2PORTAL_CERTBOT_BIN:-$(command -v certbot || true)}"
+  [[ -n "$candidate" && -x "$candidate" ]] || die "Certbot is not installed; set V2PORTAL_CERTBOT_BIN"
+  CERTBOT_BIN="$candidate"
+  if [[ "$TLS_KIND" == "ip" ]] && ! certbot_supports_ip_webroot; then
+    warn "IP webroot issuance needs Certbot 5.4 or newer"
+    if [[ -z "${V2PORTAL_CERTBOT_BIN:-}" ]] && command -v snap >/dev/null 2>&1; then
+      snap install certbot --classic
+      hash -r
+      if [[ -x /snap/bin/certbot ]]; then CERTBOT_BIN=/snap/bin/certbot; fi
+    fi
+  fi
+  if [[ "$TLS_KIND" == "ip" ]] && ! certbot_supports_ip_webroot; then
+    die "IP TLS requires Certbot 5.4+; install a newer Certbot or set V2PORTAL_CERTBOT_BIN"
+  fi
+}
+
+install_renewal_timer() {
+  local certbot_bin="$1"
+  [[ "$certbot_bin" == /* && "$certbot_bin" != *[[:space:]]* ]] || die "Certbot path must be an absolute path without whitespace"
+  cat > /etc/systemd/system/v2portal-certbot-renewal.service <<UNIT
+[Unit]
+Description=V2PORTAL Certbot renewal
+
+[Service]
+Type=oneshot
+ExecStart=$certbot_bin renew -q
+UNIT
+  cat > /etc/systemd/system/v2portal-certbot-renewal.timer <<UNIT
+[Unit]
+Description=Run V2PORTAL certificate renewal twice daily
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+OnCalendar=*-*-* 12:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now v2portal-certbot-renewal.timer
+}
+
+issue_ip_certificate() {
+  local cert_name="$1"
+  local fullchain="/etc/letsencrypt/live/$cert_name/fullchain.pem"
+  local privkey="/etc/letsencrypt/live/$cert_name/privkey.pem"
+  local renewal_config="/etc/letsencrypt/renewal/$cert_name.conf"
+  local -a options
+  options=(
+    certonly
+    --webroot
+    --webroot-path "$ACME_WEBROOT"
+    --ip-address "$IP_ADDRESS"
+    --preferred-profile shortlived
+    --cert-name "$cert_name"
+    --non-interactive
+    --agree-tos
+    --preferred-challenges http
+    --deploy-hook "$DEPLOY_HOOK"
+  )
+  if [[ -n "$ACME_EMAIL" ]]; then options+=(--email "$ACME_EMAIL"); fi
+  if [[ -f "$fullchain" && -f "$privkey" ]]; then
+    options+=(--keep-until-expiring)
+  elif [[ -f "$renewal_config" ]]; then
+    options+=(--force-renewal)
+  fi
+  "$CERTBOT_BIN" "${options[@]}"
+  [[ -f "$fullchain" && -f "$privkey" ]] || die "Certbot did not create the expected IP certificate lineage"
+}
+
+configure_ip_nginx() {
+  write_nginx_ip_http_config "$TLS_IDENTIFIER"
+  ln -sf /etc/nginx/sites-available/v2portal /etc/nginx/sites-enabled/v2portal
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t
+  systemctl enable nginx
+  systemctl restart nginx
+  if [[ "$ENABLE_TLS" == "1" ]]; then
+    prepare_certbot
+    mkdir -p "$ACME_WEBROOT/.well-known/acme-challenge"
+    chmod 0755 "$ACME_WEBROOT" "$ACME_WEBROOT/.well-known" "$ACME_WEBROOT/.well-known/acme-challenge"
+    install_acme_deploy_hook
+    issue_ip_certificate "$CERT_NAME"
+    write_nginx_ip_tls_config "$TLS_IDENTIFIER" "$CERT_NAME" "$TLS_URL_HOST"
+    nginx -t
+    systemctl reload nginx
+    install_renewal_timer "$CERTBOT_BIN"
+  fi
+}
+
+configure_domain_nginx() {
+  write_nginx_http_config "$DOMAIN"
+  ln -sf /etc/nginx/sites-available/v2portal /etc/nginx/sites-enabled/v2portal
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t
+  systemctl enable nginx
+  systemctl restart nginx
+  if [[ "$ENABLE_TLS" == "1" ]]; then
+    prepare_certbot
+    local -a options
+    options=(--nginx -d "$DOMAIN" --non-interactive --agree-tos --redirect)
+    if [[ -n "$ACME_EMAIL" ]]; then options+=(--email "$ACME_EMAIL"); fi
+    "$CERTBOT_BIN" "${options[@]}"
+    install_renewal_timer "$CERTBOT_BIN"
+  fi
+}
+
 if [[ "$SKIP_SERVICES" != "1" ]]; then
   log "Installing systemd units"
   install -m 0644 "$APP_DIR/systemd-v2portal.service" /etc/systemd/system/v2portal.service
+  # sudo needs to honor its setuid bit for the two fixed root helpers.
+  # Keep the hardened unit when sudo helpers are disabled; enable only the
+  # required privilege transition when either integration uses sudo.
+  if [[ "${V2PORTAL_WIREGUARD_USE_SUDO:-1}" == "1" || "${V2PORTAL_TLS_USE_SUDO:-1}" == "1" ]]; then
+    sed -i \
+      -e 's/^NoNewPrivileges=true$/NoNewPrivileges=false/' \
+      -e 's/^RestrictSUIDSGID=true$/RestrictSUIDSGID=false/' \
+      /etc/systemd/system/v2portal.service
+  fi
   install -m 0644 "$APP_DIR/systemd-xray.service" /etc/systemd/system/v2portal-xray.service
+  install -m 0644 "$APP_DIR/systemd-update.service" /etc/systemd/system/v2portal-update.service
+  install -m 0644 "$APP_DIR/systemd-update.timer" /etc/systemd/system/v2portal-update.timer
   if [[ -n "${V2PORTAL_TELEGRAM_TOKEN:-}" ]]; then
     install -m 0644 "$APP_DIR/systemd-telegram.service" /etc/systemd/system/v2portal-telegram.service
   else
@@ -337,6 +694,11 @@ if [[ "$SKIP_SERVICES" != "1" ]]; then
   fi
   install -m 0755 "$APP_DIR/scripts/v2portal" /usr/local/bin/v2portal
   systemctl daemon-reload
+  if [[ "${V2PORTAL_UPDATE_CHECK:-1}" == "1" ]]; then
+    systemctl enable --now v2portal-update.timer
+  else
+    systemctl disable --now v2portal-update.timer >/dev/null 2>&1 || true
+  fi
   if [[ "$SKIP_XRAY" == "1" ]]; then
     systemctl disable --now v2portal-xray.service >/dev/null 2>&1 || true
   else
@@ -350,38 +712,17 @@ if [[ "$SKIP_SERVICES" != "1" ]]; then
     systemctl restart v2portal-telegram.service
   fi
 
-  if [[ -n "$DOMAIN" ]]; then
+  if [[ "$TLS_KIND" == "ip" ]]; then
+    log "Configuring Nginx reverse proxy for IP $IP_ADDRESS"
+    configure_ip_nginx
+  elif [[ -n "$DOMAIN" ]]; then
     log "Configuring Nginx reverse proxy for $DOMAIN"
-    cat > /etc/nginx/sites-available/v2portal <<NGINX
-server {
-    listen 80;
-    listen [::]:80;
-    server_name $DOMAIN;
-    location / {
-        proxy_pass http://127.0.0.1:$PANEL_PORT;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-NGINX
-    ln -sf /etc/nginx/sites-available/v2portal /etc/nginx/sites-enabled/v2portal
-    rm -f /etc/nginx/sites-enabled/default
-    nginx -t
-    systemctl enable nginx
-    systemctl restart nginx
-    if [[ "$ENABLE_TLS" == "1" ]]; then
-      apt-get install -y --no-install-recommends certbot python3-certbot-nginx
-      certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos \
-        --email "$V2PORTAL_ACME_EMAIL" --redirect
-    fi
+    configure_domain_nginx
   fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q active; then
     ufw allow OpenSSH >/dev/null
     ufw allow "$PANEL_PORT"/tcp >/dev/null
-    [[ -z "$DOMAIN" ]] || { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; }
+    [[ -z "$TLS_IDENTIFIER" ]] || { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; }
     warn "If UFW is active, allow Xray ports 20000:45000/tcp and /udp for clients"
   fi
 else
@@ -393,7 +734,7 @@ cleanup_source
 trap - EXIT
 
 PANEL_SCHEME="http"; [[ "$ENABLE_TLS" == "1" ]] && PANEL_SCHEME="https"
-if [[ -n "$DOMAIN" ]]; then PANEL_URL="$PANEL_SCHEME://$DOMAIN"; else PANEL_URL="http://$PUBLIC_HOST:$PANEL_PORT"; fi
+if [[ -n "$TLS_IDENTIFIER" ]]; then PANEL_URL="$PANEL_SCHEME://$TLS_URL_HOST"; else PANEL_URL="http://$PUBLIC_URL_HOST:$PANEL_PORT"; fi
 printf '\n%b\n' "${GREEN}============================================================${NC}"
 printf '%b\n' "${GREEN} V2PORTAL is installed${NC}"
 printf '%b\n' "${CYAN}------------------------------------------------------------${NC}"
@@ -402,6 +743,8 @@ printf 'Username:     %s\n' "$ADMIN_USER"
 if [[ "$NEW_INSTALL" == "1" ]]; then printf 'Password:     %s\n' "$ADMIN_PASSWORD"; else printf 'Password:     unchanged (see your existing credentials)\n'; fi
 printf 'SQLite:       %s\n' "$DATA_DIR/v2portal.sqlite3"
 printf 'Telegram bot: %s\n' "$([[ -n "${V2PORTAL_TELEGRAM_TOKEN:-}" ]] && printf enabled || printf disabled)"
+printf 'WireGuard:    management enabled; apply uses the restricted root helper\n'
+printf 'Updates:      GitHub revision check timer (%s)\n' "${V2PORTAL_UPDATE_CHECK:-1}"
 printf 'Manage:       v2portal status | v2portal restart | v2portal upgrade\n'
 printf '%b\n' "${YELLOW}Set V2PORTAL_DOMAIN and DNS before using client subscription links.${NC}"
 printf '%b\n' "${GREEN}============================================================${NC}"

@@ -38,7 +38,12 @@ def _options(inbound: sqlite3.Row | dict) -> dict:
 
 
 def _public_host(inbound: sqlite3.Row | dict | None = None, explicit: str | None = None) -> str:
-    host = explicit or current_app.config.get("PUBLIC_HOST") or setting("subscription_domain")
+    host = (
+        explicit
+        or current_app.config.get("PUBLIC_HOST")
+        or setting("subscription_domain")
+        or setting("panel_domain")
+    )
     if not host and inbound is not None:
         host = inbound["tls_domain"]
     host = (host or "127.0.0.1").strip()

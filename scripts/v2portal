@@ -18,11 +18,21 @@ case "${1:-status}" in
   upgrade)
     exec /opt/v2portal/install.sh --upgrade
     ;;
+  update-check)
+    cd /opt/v2portal
+    exec .venv/bin/python -m v2portal.updates
+    ;;
+  wireguard-status)
+    exec wg show
+    ;;
+  tls-status)
+    exec certbot certificates
+    ;;
   shell)
     exec /bin/bash
     ;;
   *)
-    echo "Usage: v2portal {status|restart|logs [lines]|upgrade}" >&2
+    echo "Usage: v2portal {status|restart|logs [lines]|upgrade|update-check|wireguard-status|tls-status}" >&2
     exit 2
     ;;
 esac
