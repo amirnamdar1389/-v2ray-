@@ -9,6 +9,7 @@ import sqlite3
 import uuid as uuid_module
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from flask import current_app
 
@@ -27,6 +28,10 @@ PROTOCOLS = {
 GROUP_PROTOCOLS = {"vless", "vmess", "trojan"}
 SINGLE_PROTOCOLS = {"shadowsocks", "socks", "http", "mixed"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}$"
+)
 
 
 def utcnow() -> datetime:
@@ -47,6 +52,14 @@ def normalise_expiry(value: str | None) -> str | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc).isoformat()
+
+
+def url_host(value: str) -> str:
+    """Format a host for a URL authority, including bracketed IPv6 hosts."""
+    value = (value or "").strip()
+    if value.startswith("[") and value.endswith("]"):
+        return value
+    return f"[{value}]" if ":" in value else value
 
 
 def user_is_active(user: sqlite3.Row | dict) -> bool:
@@ -299,16 +312,16 @@ def create_inbound(
         network = (network or "tcp").split(",")[0]
         if network not in {"tcp", "ws", "grpc", "httpupgrade", "xhttp"}:
             raise ValueError("Unsupported stream network")
-    if security == "reality" and protocol in GROUP_PROTOCOLS:
-        if network not in {"tcp", "grpc", "xhttp"}:
-            raise ValueError("REALITY supports tcp, gRPC and XHTTP transports")
-        required = ("privateKey", "dest", "publicKey", "shortId")
-        if any(not settings.get(key) for key in required):
-            raise ValueError("REALITY requires privateKey, dest, publicKey and shortId in settings")
-        if not settings.get("shortIds") and not settings.get("shortId"):
-            raise ValueError("REALITY requires shortIds for the server")
-        if not settings.get("serverNames") and not tls_domain:
-            raise ValueError("REALITY requires serverNames or a TLS domain")
+        if security == "reality":
+            if network not in {"tcp", "grpc", "xhttp"}:
+                raise ValueError("REALITY supports tcp, gRPC and XHTTP transports")
+            required = ("privateKey", "dest", "publicKey", "shortId")
+            if any(not settings.get(key) for key in required):
+                raise ValueError("REALITY requires privateKey, dest, publicKey and shortId in settings")
+            if not settings.get("shortIds") and not settings.get("shortId"):
+                raise ValueError("REALITY requires shortIds for the server")
+            if not settings.get("serverNames") and not tls_domain:
+                raise ValueError("REALITY requires serverNames or a TLS domain")
     else:
         network = "tcp,udp"
     port = allocate_port(_validate_port(port)) if port not in (None, "") else allocate_port()
@@ -599,9 +612,20 @@ def update_panel_settings(values: dict) -> None:
         "telegram_bot_username",
         "payment_instructions",
     }
+    normalized = []
     for key, value in values.items():
-        if key in allowed:
-            if key == "language" and value not in {"fa", "en"}:
-                continue
-            set_setting(key, str(value or "").strip())
+        if key not in allowed:
+            continue
+        value = str(value or "").strip()
+        if key == "subscription_domain" and value and not DOMAIN_RE.fullmatch(value):
+            raise ValueError("Invalid subscription domain")
+        if key == "support_url" and value:
+            parsed = urlparse(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("Support URL must use http or https")
+        if key == "language" and value not in {"fa", "en"}:
+            continue
+        normalized.append((key, value))
+    for key, value in normalized:
+        set_setting(key, value)
     audit("admin", "settings.updated", ",".join(sorted(values)))

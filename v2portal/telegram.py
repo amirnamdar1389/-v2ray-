@@ -10,6 +10,7 @@ from flask import current_app
 
 from .db import get_db, setting
 from .i18n import translate
+from .services import url_host
 
 
 class TelegramAPI:
@@ -78,12 +79,25 @@ def notify_new_order(order_id: int) -> None:
 
 
 def subscription_url(user) -> str:
-    domain = setting("subscription_domain", "") or current_app.config.get("DOMAIN") or current_app.config.get("PUBLIC_HOST")
+    token = user["subscription_token"]
+    subscription_domain = setting("subscription_domain", "").strip()
+    if subscription_domain:
+        # An explicitly configured subscription domain is the public HTTPS
+        # endpoint; it is independent of the panel's direct listener.
+        return f"https://{url_host(subscription_domain)}/s/{token}"
+
+    # The installer puts DOMAIN/IP_ADDRESS behind Nginx.  Without either, the
+    # panel is reached directly on PUBLIC_HOST:PANEL_PORT.  Do not mistake an
+    # IP-only PUBLIC_HOST for an HTTPS virtual host or drop the direct port.
+    domain = current_app.config.get("DOMAIN", "") or current_app.config.get("IP_ADDRESS", "")
     if domain:
-        return f"https://{domain}/s/{user['subscription_token']}"
+        tls_enabled = setting("tls_enabled", "0") == "1" or bool(current_app.config.get("TLS_ENABLED", False))
+        scheme = "https" if tls_enabled else "http"
+        return f"{scheme}://{url_host(domain)}/s/{token}"
+
     host = current_app.config.get("PUBLIC_HOST") or "127.0.0.1"
     port = current_app.config.get("PANEL_PORT", 9091)
-    return f"http://{host}:{port}/s/{user['subscription_token']}"
+    return f"http://{url_host(host)}:{port}/s/{token}"
 
 
 def notify_order_approved(order_id: int) -> None:

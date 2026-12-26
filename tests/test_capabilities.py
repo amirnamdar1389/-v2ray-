@@ -429,6 +429,28 @@ class CapabilitiesTestCase(unittest.TestCase):
         pruned = self.client.post("/api/admin/webhooks/prune", headers=write)
         self.assertEqual(pruned.status_code, 200)
 
+    def test_settings_api_validates_public_urls(self):
+        write = self._token("write")
+        with self.app.app_context():
+            db.set_setting("company_name", "original")
+        for payload in (
+            {"company_name": "changed", "subscription_domain": "bad..example"},
+            {"support_url": "javascript:alert(1)"},
+        ):
+            response = self.client.post("/api/admin/settings", json=payload, headers=write)
+            self.assertEqual(response.status_code, 400, response.data)
+            with self.app.app_context():
+                self.assertEqual(db.setting("company_name"), "original")
+        response = self.client.post(
+            "/api/admin/settings",
+            json={"subscription_domain": "subscriptions.test", "support_url": "https://support.test/help"},
+            headers=write,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        with self.app.app_context():
+            self.assertEqual(db.setting("subscription_domain"), "subscriptions.test")
+            self.assertEqual(db.setting("support_url"), "https://support.test/help")
+
     def test_capabilities_page_and_public_purchase_tracking_link(self):
         self._login()
         self._english()

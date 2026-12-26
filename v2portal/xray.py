@@ -20,7 +20,7 @@ from urllib.parse import quote, urlencode
 from flask import current_app
 
 from .db import get_db, setting
-from .services import GROUP_PROTOCOLS, SINGLE_PROTOCOLS, user_is_active
+from .services import GROUP_PROTOCOLS, SINGLE_PROTOCOLS, url_host, user_is_active
 
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
@@ -40,9 +40,11 @@ def _options(inbound: sqlite3.Row | dict) -> dict:
 def _public_host(inbound: sqlite3.Row | dict | None = None, explicit: str | None = None) -> str:
     host = (
         explicit
-        or current_app.config.get("PUBLIC_HOST")
         or setting("subscription_domain")
+        or current_app.config.get("PUBLIC_HOST")
         or setting("panel_domain")
+        or current_app.config.get("DOMAIN")
+        or current_app.config.get("IP_ADDRESS")
     )
     if not host and inbound is not None:
         host = inbound["tls_domain"]
@@ -233,10 +235,14 @@ def build_config() -> dict:
         credentials = db.execute(
             "SELECT c.*, u.username, u.status, u.expires_at, u.data_limit_gb, u.data_used_gb "
             "FROM user_credentials c JOIN users u ON u.id = c.user_id "
-            "WHERE c.inbound_id = ? AND c.enabled = 1 ORDER BY c.id",
+            "WHERE c.inbound_id = ? ORDER BY c.id",
             (inbound["id"],),
         ).fetchall()
-        active = [credential for credential in credentials if user_is_active(credential)]
+        active = [
+            credential
+            for credential in credentials
+            if credential["enabled"] and user_is_active(credential)
+        ]
         if credentials and not active:
             # Pending/disabled users must not leave a default credential exposed.
             continue
@@ -383,11 +389,11 @@ def credential_link(inbound: sqlite3.Row | dict, credential: sqlite3.Row | dict,
             if not credential["uuid"]:
                 return None
             query["encryption"] = "none"
-            return f"vless://{quote(credential['uuid'], safe='')}@{host}:{port}?{urlencode(query)}#{fragment}"
+            return f"vless://{quote(credential['uuid'], safe='')}@{url_host(host)}:{port}?{urlencode(query)}#{fragment}"
         if protocol == "trojan":
             if not credential["password"]:
                 return None
-            return f"trojan://{quote(credential['password'], safe='')}@{host}:{port}?{urlencode(query)}#{fragment}"
+            return f"trojan://{quote(credential['password'], safe='')}@{url_host(host)}:{port}?{urlencode(query)}#{fragment}"
         if not credential["uuid"]:
             return None
         options = _options(inbound)
@@ -414,13 +420,13 @@ def credential_link(inbound: sqlite3.Row | dict, credential: sqlite3.Row | dict,
         if not credential["password"]:
             return None
         raw = base64.urlsafe_b64encode(f"{inbound['cipher']}:{credential['password']}".encode()).decode().rstrip("=")
-        return f"ss://{raw}@{host}:{port}#{fragment}"
+        return f"ss://{raw}@{url_host(host)}:{port}#{fragment}"
     if protocol in {"http", "socks", "mixed"}:
         if not credential["password"]:
             return None
         auth = f"{quote(credential['username'], safe='')}:{quote(credential['password'], safe='')}"
         scheme = "http" if protocol == "mixed" else protocol
-        return f"{scheme}://{auth}@{host}:{port}#{fragment}"
+        return f"{scheme}://{auth}@{url_host(host)}:{port}#{fragment}"
     return None
 
 

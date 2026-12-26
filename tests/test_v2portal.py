@@ -129,6 +129,90 @@ class V2PortalTestCase(unittest.TestCase):
             protocols = {item["protocol"] for item in config["inbounds"]}
             self.assertEqual(protocols, {"vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door"})
 
+    def test_group_transport_selection_is_preserved(self):
+        with self.app.app_context():
+            inbound_ids = []
+            for network in ("ws", "grpc", "httpupgrade", "xhttp"):
+                inbound_ids.append(
+                    create_inbound(
+                        f"transport-{network}",
+                        "vless",
+                        network=network,
+                        settings={"path": f"/{network}", "host": "cdn.test"},
+                    )
+                )
+            create_user("transport-user", status="active")
+            rows = db.get_db().execute(
+                "SELECT id, network, port FROM inbounds WHERE id IN (%s)"
+                % ",".join("?" for _ in inbound_ids),
+                inbound_ids,
+            ).fetchall()
+            self.assertEqual({row["id"]: row["network"] for row in rows}, {
+                inbound_id: network
+                for inbound_id, network in zip(inbound_ids, ("ws", "grpc", "httpupgrade", "xhttp"))
+            })
+            generated = {item["tag"]: item for item in build_config()["inbounds"]}
+            for row in rows:
+                inbound = generated[f"inbound-{row['id']}-{row['port']}"]
+                self.assertEqual(inbound["streamSettings"]["network"], row["network"])
+
+    def test_disabled_only_credential_does_not_restore_default(self):
+        with self.app.app_context():
+            create_inbound("disabled credential", "vless", network="tcp", inbound_uuid="default-uuid")
+            user_id = create_user("credential-user", status="active")
+            credential = db.get_db().execute(
+                "SELECT id FROM user_credentials WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            db.get_db().execute("UPDATE user_credentials SET enabled = 0 WHERE id = ?", (credential["id"],))
+            self.assertEqual(build_config()["inbounds"], [])
+
+    def test_telegram_subscription_url_uses_direct_panel_for_ip_only_hosts(self):
+        with self.app.app_context():
+            user_id = create_user("url-user", status="active")
+            user = db.get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            from v2portal.telegram import subscription_url
+
+            self.app.config.update({"PUBLIC_HOST": "192.0.2.10", "DOMAIN": "", "IP_ADDRESS": "", "TLS_ENABLED": False})
+            self.assertEqual(
+                subscription_url(user),
+                f"http://192.0.2.10:9091/s/{user['subscription_token']}",
+            )
+            self.app.config["PUBLIC_HOST"] = "2001:db8::1"
+            self.assertEqual(
+                subscription_url(user),
+                f"http://[2001:db8::1]:9091/s/{user['subscription_token']}",
+            )
+            self.app.config.update({"DOMAIN": "panel.test", "IP_ADDRESS": "", "TLS_ENABLED": True})
+            self.assertEqual(
+                subscription_url(user),
+                f"https://panel.test/s/{user['subscription_token']}",
+            )
+            self.app.config["TLS_ENABLED"] = False
+            self.assertEqual(
+                subscription_url(user),
+                f"http://panel.test/s/{user['subscription_token']}",
+            )
+
+    def test_xray_subscription_link_brackets_ipv6_authority(self):
+        with self.app.app_context():
+            user_id = create_user("ipv6-user", status="active")
+            create_inbound("IPv6 VLESS", "vless", network="tcp")
+            self.app.config["PUBLIC_HOST"] = "2001:db8::1"
+            from v2portal.xray import subscription_links
+
+            link = subscription_links(user_id)[0]
+            self.assertIn("@[2001:db8::1]:", link)
+
+    def test_subscription_domain_overrides_install_host(self):
+        with self.app.app_context():
+            db.set_setting("subscription_domain", "subscriptions.test")
+            self.app.config["PUBLIC_HOST"] = "192.0.2.10"
+            user_id = create_user("domain-user", status="active")
+            create_inbound("domain VLESS", "vless", network="tcp")
+            from v2portal.xray import subscription_links
+
+            self.assertIn("@subscriptions.test:", subscription_links(user_id)[0])
+
     def test_reality_requires_key_material(self):
         with self.app.app_context():
             with self.assertRaises(ValueError):
